@@ -2,6 +2,7 @@
 import os
 import json
 import logging
+import threading
 import time
 from decimal import Decimal
 from urllib.parse import urlsplit
@@ -21,6 +22,15 @@ PROVIDER_SILENT = ("Платёжный сервис не ответил. Обн�
                    "lunariaai.support@gmail.com.")
 RUB_NOT_AVAILABLE = "Оплата в рублях пока недоступна. Попробуйте позже."
 RUB_TEMPORARILY_UNAVAILABLE = "Оплата в рублях временно недоступна. Попробуйте позже."
+
+# LAVA-SPEED DESIGN §3: trust a successful catalog check for 10 minutes (monotonic clock) per offer and option;
+# one pooled client per process, idle connections closed after 2 s so a long-idle one is never reused under a POST.
+CATALOG_TTL_SECONDS = 600
+KEEPALIVE_SECONDS = 2
+_verified_offers = {}
+_verified_offers_lock = threading.Lock()
+_shared_client = None
+_shared_client_lock = threading.Lock()
 
 
 class InvoiceNotCreated(HTTPException):
@@ -94,6 +104,15 @@ def configured():
         return False
 
 
+def client():
+    global _shared_client
+    with _shared_client_lock:
+        if _shared_client is None or _shared_client.is_closed is True:
+            _shared_client = httpx.Client(follow_redirects=False, limits=httpx.Limits(
+                max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_SECONDS))
+        return _shared_client
+
+
 def request(method, path, **kwargs):
     key = os.getenv("LAVA_API_KEY")
     if not key:
@@ -111,10 +130,16 @@ def request(method, path, **kwargs):
             "http_status": response.status_code if response is not None else None,
         }))
 
+    def log_success():
+        logger.warning("Lava request ok %s", json.dumps({
+            "operation": operation,
+            "duration_ms": round((time.monotonic() - started) * 1000),
+            "http_status": response.status_code,
+        }))
+
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            response = client.request(method, BASE_URL + path,
-                                      headers={"X-Api-Key": key, "Accept": "application/json"}, **kwargs)
+        response = client().request(method, BASE_URL + path, timeout=timeout,
+                                    headers={"X-Api-Key": key, "Accept": "application/json"}, **kwargs)
         stage = "http_status"
         if 400 <= response.status_code < 500 and operation == "invoice_create":
             try:
@@ -135,11 +160,13 @@ def request(method, path, **kwargs):
         if not 200 <= response.status_code < 300:
             raise HTTPException(502, PROVIDER_SILENT)
         if response.status_code == 204:
+            log_success()
             return None
         stage = "decode_response"
         value = response.json()
         if not isinstance(value, dict):
             raise ValueError()
+        log_success()
         return value
     except HTTPException as error:
         log_failure(error)
@@ -152,11 +179,30 @@ def request(method, path, **kwargs):
         raise HTTPException(502, PROVIDER_SILENT) from None
 
 
+def forget_offer(offer_id):
+    """Drop every cached catalog check of this offer: the next invoice reads the catalog again."""
+    with _verified_offers_lock:
+        for key in [key for key in _verified_offers if key[0] == offer_id]:
+            del _verified_offers[key]
+
+
 def verified_offer(offer_id, option="premium_month"):
     """Reject catalog drift before creating a chargeable invoice; never set custom amount.
 
     Subscriptions (month, year) need a SUBSCRIPTION product; the pack a one-time product (not a subscription).
+    A successful check is trusted for CATALOG_TTL_SECONDS; a refusal is never cached. The lock is not held during HTTP.
     """
+    with _verified_offers_lock:
+        cached = _verified_offers.get((offer_id, option))
+    if cached is not None and time.monotonic() - cached[1] < CATALOG_TTL_SECONDS:
+        return cached[0]
+    product_id = _read_verified_offer(offer_id, option)
+    with _verified_offers_lock:
+        _verified_offers[(offer_id, option)] = (product_id, time.monotonic())
+    return product_id
+
+
+def _read_verified_offer(offer_id, option):
     periodicity, amount = offers.LAVA_PERIODICITY[option], offers.LAVA_RUB[option]
     subscription = periodicity != "ONE_TIME"
     path = "/api/v2/products?showAllSubscriptionPeriods=true"
