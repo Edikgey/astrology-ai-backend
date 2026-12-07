@@ -22,6 +22,8 @@ from modules.billing_conflicts import conflict_for, record_conflict, locked_bill
 from modules.product_analytics import capture_payment_failure
 
 logger = logging.getLogger(__name__)
+# Refusal lines get their own logger: this module's logger stays the financial reconciliation trail only.
+refusal_logger = logging.getLogger("lava.refusals")
 
 EVENTS = {"payment.success", "payment.failed", "subscription.recurring.payment.success",
           "subscription.recurring.payment.failed", "subscription.cancelled", "refund.success", "chargeback.initiated"}
@@ -68,7 +70,7 @@ def closed_reason(reason):
 def webhook_refused(body, http_status, reason):
     """One line per refused delivery: event type, status and reason only (no ids, email, amounts or body)."""
     kind = (body.get("event_type") or body.get("eventType")) if isinstance(body, dict) else None
-    logger.warning("Lava webhook refused %s", json.dumps({
+    refusal_logger.warning("Lava webhook refused %s", json.dumps({
         "event_type": kind if isinstance(kind, str) and kind in EVENTS else "other",
         "http_status": http_status, "reason": closed_reason(reason)}))
 
@@ -139,7 +141,7 @@ def reconcile_checkout(db, user_id):
         state = snapshot(SimpleNamespace(contract_id=contract, buyer_email=buyer, periodicity=periodicity)) if status == "FAILED" else None
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as error:
         # snapshot() names its failed check; anything else failed on the invoice read above.
-        logger.warning("Lava checkout refused %s", json.dumps({
+        refusal_logger.warning("Lava checkout refused %s", json.dumps({
             "reason": closed_reason(getattr(error, "reason", "invoice_invalid"))}))
         raise HTTPException(502, CHECKOUT_UNKNOWN) from None
     user = locked_user(db, user_id)
