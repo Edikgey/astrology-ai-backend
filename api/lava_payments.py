@@ -46,6 +46,7 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
             raise ValueError()
         event = json.loads(raw)
     except (ValueError, UnicodeError):
+        lava_billing.webhook_refused(None, 400, "event_invalid")
         raise HTTPException(400, "Invalid webhook body") from None
     outcome = await run_in_threadpool(lava_billing.process_event, db, event)
     return {"received": True, "outcome": outcome}
