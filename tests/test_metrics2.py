@@ -742,6 +742,7 @@ class Metrics2LavaWebhookTests(Metrics2Base):
         self.catalog = lava_fx.catalog()
         self.invoice = {'id': str(uuid4()), 'status': 'NEW', 'amountTotal': {'amount': 799, 'currency': 'RUB'},
                         'paymentUrl': 'https://pay.example.test/invoice'}
+        lava_fx.reset_lava_state(); self.addCleanup(lava_fx.reset_lava_state)
         network = patch('modules.lava_client.request', side_effect=self.provider)
         self.network = network.start(); self.addCleanup(network.stop)
         with self.sessions() as db:

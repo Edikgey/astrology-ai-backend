@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 import test_postgres_usage as pg
 from database.queries import User, BillingEvent, LavaCheckout, GPTUsage
 from modules import lava_billing as billing
-from test_lava import OFFER, PRODUCT, CONTRACT, ENV, iso, InvoiceScript, CancelScript
+from test_lava import OFFER, PRODUCT, CONTRACT, ENV, iso, InvoiceScript, CancelScript, reset_lava_state
 
 WAIT = 5  # seconds: every barrier/event wait is bounded; a broken ordering fails, it never hangs
 
@@ -31,6 +31,7 @@ class LavaPostgresTests(unittest.TestCase):
 
     def setUp(self):
         pg.PostgreSQLUsageTests.setUp(self)
+        reset_lava_state(); self.addCleanup(reset_lava_state)
         with self.engine.begin() as conn:
             conn.exec_driver_sql("UPDATE users SET payment_provider='paddle', provider_customer_id='customer', provider_subscription_id='subscription' WHERE id=1")
             conn.exec_driver_sql("INSERT INTO paddle_events VALUES ('old-event', 'subscription.updated', now(), now(), 'processed')")

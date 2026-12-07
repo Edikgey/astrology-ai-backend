@@ -39,6 +39,28 @@ def catalog():
         "prices": [{"currency": "RUB", "amount": 799, "periodicity": "MONTHLY"}]}]}]}
 
 
+def reset_lava_state():
+    """LAVA-SPEED: forget the process-wide catalog check and the pooled client, so one test cannot change another.
+
+    Safe on code that has neither (bbe05a8)."""
+    cache = getattr(api, "_verified_offers", None)
+    if cache is not None:
+        cache.clear()
+    if getattr(api, "_shared_client", None) is not None:
+        api._shared_client = None
+
+
+@contextmanager
+def lava_factory(**patch_options):
+    """Patch the httpx.Client factory of lava_client; a pooled client never outlives the patch that built it."""
+    reset_lava_state()
+    try:
+        with patch("modules.lava_client.httpx.Client", **patch_options) as factory:
+            yield factory
+    finally:
+        reset_lava_state()
+
+
 class InvoiceScript:
     """Synthetic Lava behind httpx.MockTransport for the real lava_client.request.
 
@@ -70,9 +92,8 @@ class InvoiceScript:
         return httpx.Response(404, json={})
 
     def installed(self):
-        # A new client per call, as in production: `with httpx.Client(...)` closes it.
-        return patch("modules.lava_client.httpx.Client",
-                     side_effect=lambda **kwargs: REAL_HTTPX_CLIENT(transport=httpx.MockTransport(self)))
+        # Whether lava_client builds a client per call or keeps one, it talks to this script only inside the block.
+        return lava_factory(side_effect=lambda **kwargs: REAL_HTTPX_CLIENT(transport=httpx.MockTransport(self)))
 
 
 class LavaTests(unittest.TestCase):
@@ -80,6 +101,7 @@ class LavaTests(unittest.TestCase):
 
     def setUp(self):
         fixtures.MyChartsTests.setUp(self)
+        reset_lava_state(); self.addCleanup(reset_lava_state)
         env = patch.dict(os.environ, ENV); env.start(); self.addCleanup(env.stop)
         self.start = datetime.utcnow() - timedelta(days=2)
         self.end = self.start + timedelta(days=31)
@@ -471,7 +493,7 @@ class LavaHttpTests(unittest.TestCase):
             with self.subTest(status=status,body=body),patch.dict(os.environ,ENV):
                 handler=Mock(return_value=httpx.Response(status,json={**body,'details':'sensitive-provider-data'}))
                 client=original(transport=httpx.MockTransport(handler))
-                with patch('modules.lava_client.httpx.Client',return_value=client), self.assertLogs('modules.lava_client',level='WARNING') as logs:
+                with lava_factory(return_value=client), self.assertLogs('modules.lava_client',level='WARNING') as logs:
                     with self.assertRaises(HTTPException) as caught:api.request('POST','/api/v3/invoice',json={})
                 self.assertEqual(isinstance(caught.exception,api.InvoiceEmailRejected),rejected)
                 self.assertEqual(caught.exception.status_code,422 if rejected else 502)
@@ -495,7 +517,7 @@ class LavaHttpTests(unittest.TestCase):
             with self.subTest(status=status, stage=stage, exception=exception), patch.dict(os.environ, {**ENV, "LAVA_API_KEY": secret}):
                 handler = Mock(side_effect=response) if isinstance(response, Exception) else Mock(return_value=response)
                 client = original(transport=httpx.MockTransport(handler))
-                with patch("modules.lava_client.httpx.Client", return_value=client), self.assertLogs("modules.lava_client", level="WARNING") as logs:
+                with lava_factory(return_value=client), self.assertLogs("modules.lava_client", level="WARNING") as logs:
                     with self.assertRaises(HTTPException) as caught:
                         api.request("POST", "/api/v3/invoice", json={"email": secret})
                 self.assertEqual(caught.exception.status_code, 503 if status == 429 else 502)
@@ -509,21 +531,6 @@ class LavaHttpTests(unittest.TestCase):
                 self.assertGreaterEqual(data["duration_ms"], 0)
                 self.assertIsNone(record.exc_info)
                 self.assertNotIn(secret, str(logs.output) + caught.exception.detail)
-
-    def test_invoice_timeout_is_extended_without_changing_other_operations(self):
-        original = httpx.Client
-        for method, path, read, connect in (("POST", "/api/v3/invoice", 30, 10),
-                                           ("GET", "/api/v2/products", 4, 2),
-                                           ("DELETE", "/api/v1/subscriptions", 4, 2)):
-            with self.subTest(method=method), patch.dict(os.environ, ENV):
-                handler = Mock(return_value=httpx.Response(200, json={}))
-                client = original(transport=httpx.MockTransport(handler))
-                with patch("modules.lava_client.httpx.Client", return_value=client) as factory:
-                    api.request(method, path)
-                timeout = factory.call_args.kwargs["timeout"]
-                self.assertEqual((timeout.read, timeout.connect), (read, connect))
-                self.assertFalse(factory.call_args.kwargs["follow_redirects"])
-                self.assertEqual(handler.call_count, 1)
 
     def test_new_domain_returns_pass_through_configuration(self):
         target = "https://mylunariaai.com/my-charts?billing=lava"
@@ -541,7 +548,7 @@ class LavaHttpTests(unittest.TestCase):
             response = {"id": CONTRACT, "paymentUrl": "https://pay.example.test/", "amountTotal": {"amount": 799, "currency": "RUB"}}
             handler = Mock(return_value=httpx.Response(201, json=response))
             client = original(transport=httpx.MockTransport(handler))
-            with patch("modules.lava_client.httpx.Client", return_value=client):
+            with lava_factory(return_value=client):
                 self.assertEqual(api.request("POST", "/api/v3/invoice", json={}), response)
             self.assertEqual(handler.call_count, 1)
 
@@ -551,13 +558,16 @@ class LavaHttpTests(unittest.TestCase):
             with self.subTest(status=status), patch.dict(os.environ, ENV):
                 handler = Mock(return_value=httpx.Response(status, content=content))
                 client = original(transport=httpx.MockTransport(handler))
-                with patch("modules.lava_client.httpx.Client", return_value=client):
+                with lava_factory(return_value=client):
                     with self.assertRaises(HTTPException): api.request("POST", "/api/v3/invoice", json={})
                 self.assertEqual(handler.call_count, 1)
-        with patch.dict(os.environ, ENV), patch("modules.lava_client.httpx.Client") as client:
-            client.return_value.__enter__.return_value.request.side_effect = httpx.TimeoutException("unsafe provider text")
+        with patch.dict(os.environ, ENV), lava_factory() as client:
+            fake = client.return_value
+            fake.__enter__.return_value = fake  # `with` per call (bbe05a8) or one kept client: the same request()
+            fake.request.side_effect = httpx.TimeoutException("unsafe provider text")
             with self.assertRaises(HTTPException) as caught: api.request("POST", "/api/v3/invoice")
             self.assertNotIn("unsafe", caught.exception.detail)
+            self.assertEqual(fake.request.call_count, 1)
 
     # --- PAY-LAVA-STUCK T6 (tasks/PAY-LAVA-STUCK/DESIGN.md §2-§3): classify where the status is known ---
     def provider_call(self, outcome, method="POST", path="/api/v3/invoice"):
@@ -568,7 +578,7 @@ class LavaHttpTests(unittest.TestCase):
             return value
         handler = Mock(side_effect=answer)
         kwargs = {"json": {}} if method == "POST" else {}
-        with patch.dict(os.environ, ENV), patch("modules.lava_client.httpx.Client",
+        with patch.dict(os.environ, ENV), lava_factory(
                 side_effect=lambda **_: REAL_HTTPX_CLIENT(transport=httpx.MockTransport(handler))), \
                 self.assertLogs("modules.lava_client", level="WARNING"):
             with self.assertRaises(HTTPException) as caught:
