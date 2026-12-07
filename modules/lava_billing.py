@@ -37,6 +37,41 @@ HAS_SUBSCRIPTION = ("Оплата в рублях для этого аккаун
 NO_LAVA_SUBSCRIPTION = "У аккаунта нет подписки через Lava.top — отключать нечего. Обновите страницу."
 CREATION_UNCLEAR = "Создание оплаты ожидает проверки. Обратитесь в поддержку перед повторной оплатой."
 
+# Closed reason codes of a refused webhook delivery or checkout reconciliation (LAVA-HOOK-400 DESIGN §2.1).
+REFUSAL_REASONS = frozenset({
+    "event_invalid", "binding_pending", "checkout_mismatch", "pack_mismatch", "pack_pending",
+    "subscription_id", "subscription_buyer", "subscription_periodicity", "subscription_status",
+    "subscription_dates", "subscription_payments", "subscription_amount", "confirmation_pending",
+    "paid_period_missing", "record_invalid", "provider_unavailable", "invoice_invalid", "unclassified"})
+
+
+class Refused(ValueError):
+    """A failed check with its reason code; only the code is ever logged, never a message or a value."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Pending(HTTPException):
+    """503: Lava has not confirmed yet, so the delivery stays retryable; carries its reason code."""
+
+    def __init__(self, detail, reason):
+        super().__init__(503, detail)
+        self.reason = reason
+
+
+def closed_reason(reason):
+    return reason if reason in REFUSAL_REASONS else "unclassified"
+
+
+def webhook_refused(body, http_status, reason):
+    """One line per refused delivery: event type, status and reason only (no ids, email, amounts or body)."""
+    kind = (body.get("event_type") or body.get("eventType")) if isinstance(body, dict) else None
+    logger.warning("Lava webhook refused %s", json.dumps({
+        "event_type": kind if isinstance(kind, str) and kind in EVENTS else "other",
+        "http_status": http_status, "reason": closed_reason(reason)}))
+
 
 def subscription_amount(periodicity):
     return offers.LAVA_RUB[offers.LAVA_SUBSCRIPTIONS[periodicity]]
@@ -102,7 +137,10 @@ def reconcile_checkout(db, user_id):
         if status not in ("NEW", "IN_PROGRESS", "COMPLETED", "FAILED"):
             raise ValueError()
         state = snapshot(SimpleNamespace(contract_id=contract, buyer_email=buyer, periodicity=periodicity)) if status == "FAILED" else None
-    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
+    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as error:
+        # snapshot() names its failed check; anything else failed on the invoice read above.
+        logger.warning("Lava checkout refused %s", json.dumps({
+            "reason": closed_reason(getattr(error, "reason", "invoice_invalid"))}))
         raise HTTPException(502, CHECKOUT_UNKNOWN) from None
     user = locked_user(db, user_id)
     checkout = db.get(LavaCheckout, binding)
@@ -328,30 +366,55 @@ def parse_event(body):
 
 
 def snapshot(checkout):
+    """Lava's subscription state; a failed check raises Refused with its reason code.
+
+    Paid (`status` or a recurrent payment COMPLETED): every check is strict. Unpaid (rule U, LAVA-HOOK-400
+    DESIGN §2.2): an abandoned first payment has no live subscription, so `buyer.email` and `periodicity` are
+    compared only when present, and a missing or undocumented `subscriptionStatus` becomes FAILED only when
+    `status` is FAILED, else None (not final). An unpaid answer can only ever fail the attempt, never grant access.
+    """
     value = api.request("GET", "/api/v1/subscriptions/" + checkout.contract_id)
-    if (api.external_id(value["id"]) != checkout.contract_id or value["buyer"]["email"] != checkout.buyer_email
-            or value["periodicity"] != checkout.periodicity):
-        raise ValueError("Subscription binding mismatch")
-    if value["subscriptionStatus"] not in ("ACTIVE", "CANCELLED", "FAILED"):
-        raise ValueError()
-    # API supplies exact expiry; never synthesize a month by adding 30 days.
-    end = utc(value["expiredAt"]) if value.get("expiredAt") else None
-    cancelled = utc(value["cancelledAt"]) if value.get("cancelledAt") else None
-    terminated = utc(value["terminatedAt"]) if value.get("terminatedAt") else None
-    payments = []
-    completed_ids = set()
-    if value["status"] == "COMPLETED":
-        payments.append((utc(value["datetime"]), value["receipt"]))
-        completed_ids.add(checkout.contract_id)
-    for payment in value.get("recurrentPayments") or []:
-        if payment["status"] == "COMPLETED":
-            payments.append((utc(payment["datetime"]), payment))
-            completed_ids.add(api.external_id(payment["id"]))
-    paid = max(payments, key=lambda p: p[0]) if payments else None
-    if paid and (Decimal(str(paid[1]["amount"])) != subscription_amount(checkout.periodicity) or paid[1]["currency"] != "RUB"):
-        raise ValueError("Unexpected paid amount")
+    stage = "subscription_id"
+    try:
+        if api.external_id(value["id"]) != checkout.contract_id:
+            raise ValueError()
+        stage = "subscription_payments"
+        payments = []
+        completed_ids = set()
+        if value["status"] == "COMPLETED":
+            payments.append((utc(value["datetime"]), value["receipt"]))
+            completed_ids.add(checkout.contract_id)
+        for payment in value.get("recurrentPayments") or []:
+            if payment["status"] == "COMPLETED":
+                payments.append((utc(payment["datetime"]), payment))
+                completed_ids.add(api.external_id(payment["id"]))
+        paid = max(payments, key=lambda p: p[0]) if payments else None
+        stage = "subscription_buyer"
+        buyer = value["buyer"]["email"] if paid else (value.get("buyer") or {}).get("email")
+        if (paid or buyer is not None) and buyer != checkout.buyer_email:
+            raise ValueError()
+        stage = "subscription_periodicity"
+        periodicity = value["periodicity"] if paid else value.get("periodicity")
+        if (paid or periodicity is not None) and periodicity != checkout.periodicity:
+            raise ValueError()
+        stage = "subscription_status"
+        status = value["subscriptionStatus"] if paid else value.get("subscriptionStatus")
+        if status not in ("ACTIVE", "CANCELLED", "FAILED"):
+            if paid:
+                raise ValueError()
+            status = "FAILED" if value["status"] == "FAILED" else None
+        stage = "subscription_dates"
+        # API supplies exact expiry; never synthesize a month by adding 30 days.
+        end = utc(value["expiredAt"]) if value.get("expiredAt") else None
+        cancelled = utc(value["cancelledAt"]) if value.get("cancelledAt") else None
+        terminated = utc(value["terminatedAt"]) if value.get("terminatedAt") else None
+        stage = "subscription_amount"
+        if paid and (Decimal(str(paid[1]["amount"])) != subscription_amount(checkout.periodicity) or paid[1]["currency"] != "RUB"):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
+        raise Refused(stage) from None
     return dict(paid=paid[0] if paid else None, end=end, cancelled=cancelled,
-                terminated=terminated, status=value["subscriptionStatus"], completed_ids=completed_ids)
+                terminated=terminated, status=status, completed_ids=completed_ids)
 
 
 def apply_snapshot(db, user, checkout, state):
@@ -381,7 +444,7 @@ def apply_snapshot(db, user, checkout, state):
         user.subscription_status = "canceled" if cancel_at else "past_due" if state["status"] == "FAILED" else "active"
         checkout.paid_at = paid
     elif paid:
-        raise ValueError("Missing paid period")
+        raise Refused("paid_period_missing")
     # Lava does not expose a customer ID; email is a cross-check, never identity.
     user.payment_provider = "lava"
     user.provider_customer_id = None
@@ -406,16 +469,19 @@ def financial_checkout(db, event):
 
 def process_event(db, body):
     user_id, owner_checked = None, False  # analytics only: confirmation failures after binding
+    stage = "event_invalid"  # reason of an implicit check failure; Refused and Pending carry their own
     try:
         event = parse_event(body)
         if event is None:
             return "ignored_event_type"
+        stage = "checkout_mismatch"
         # Provider namespaces preserve event identity across migration/deployment.
         event["key"] = "lava:" + event["key"]
         if db.get(BillingEvent, event["key"]):
             db.rollback(); return "duplicate"
         if event["kind"] in FINANCIAL and db.query(QuestionPack).filter_by(
                 provider="lava", offer_id=event["offer"], product_id=event["product"]).first():
+            stage = "record_invalid"
             return process_pack_financial(db, event)
         if event["kind"] in FINANCIAL:
             checkout, candidates, paid = financial_checkout(db, event)
@@ -429,9 +495,10 @@ def process_event(db, body):
             if not checkout:
                 pack = db.query(QuestionPack).filter_by(provider="lava", contract_id=event["root"]).first()
                 if pack:
+                    stage = "pack_mismatch"
                     return process_pack_payment(db, event, pack)
                 # Includes webhook-before-checkout-response race: retry, do not bind by email.
-                raise HTTPException(503, "Payment binding is not available yet")
+                raise Pending("Payment binding is not available yet", "binding_pending")
             if checkout.product_id != event["product"] or checkout.buyer_email != event["email"]:
                 raise ValueError("Checkout mismatch")
             if event["kind"] != "subscription.cancelled" and (not event["status"].startswith("subscription-")
@@ -457,13 +524,14 @@ def process_event(db, body):
                 state = snapshot(saved)
                 if event["kind"] not in FINANCIAL:
                     if event["kind"] == "payment.failed" and not state["paid"] and state["status"] != "FAILED":
-                        raise HTTPException(503, "Payment failure confirmation is pending")
+                        raise Pending("Payment failure confirmation is pending", "confirmation_pending")
                     if event["kind"].endswith(".success") and event["contract"] not in state["completed_ids"]:
-                        raise HTTPException(503, "Payment confirmation is pending")
+                        raise Pending("Payment confirmation is pending", "confirmation_pending")
                     if success and (not state["paid"] or not state["end"] or state["paid"] >= state["end"]):
-                        raise ValueError("Missing paid period")
+                        raise Refused("paid_period_missing")
                     if event["kind"] == "subscription.cancelled" and not (state["cancelled"] or state["terminated"] or state["status"] == "CANCELLED"):
-                        raise HTTPException(503, "Cancellation confirmation is pending")
+                        raise Pending("Cancellation confirmation is pending", "confirmation_pending")
+        stage = "record_invalid"
         db.rollback()
         user = locked_billing_user(db, user_id) if user_id else None
         insert = pg_insert if db.bind.dialect.name == "postgresql" else sqlite_insert
@@ -494,7 +562,7 @@ def process_event(db, body):
                         checkout.updated_at = max(times) if times else checkout.updated_at
                     else:
                         # API has not caught up, so keep delivery retryable.
-                        raise HTTPException(503, "Cancellation confirmation is pending")
+                        raise Pending("Cancellation confirmation is pending", "confirmation_pending")
             elif checkout.updated_at and event["at"] < checkout.updated_at:
                 outcome = "ignored_stale"
             elif state:
@@ -511,10 +579,14 @@ def process_event(db, body):
             capture_payment_failure(db, user_id, "lava", "first_payment" if event["kind"] == "payment.failed" else "renewal",
                                     "payment_failed:lava:" + event["contract"])
         return outcome
-    except HTTPException:
-        db.rollback(); raise
-    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
+    except HTTPException as error:
         db.rollback()
+        # An HTTPException without a code came from lava_client: Lava did not answer or was not 2xx.
+        webhook_refused(body, error.status_code, getattr(error, "reason", "provider_unavailable"))
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as error:
+        db.rollback()
+        webhook_refused(body, 400, getattr(error, "reason", stage))
         if owner_checked and user_id:
             capture_payment_failure(db, user_id, "lava", "confirmation", "payment_failed:confirmation:" + event["key"])
         raise HTTPException(400, "Invalid or unverified Lava event") from None
@@ -547,7 +619,7 @@ def process_pack_payment(db, event, pack):
             or receipt["currency"] != "RUB" or Decimal(str(receipt["amount"])) != offers.LAVA_RUB["question_pack"]):
         raise ValueError("Pack invoice mismatch")
     if invoice["status"] != ("COMPLETED" if success else "FAILED"):
-        raise HTTPException(503, "Payment confirmation is pending")
+        raise Pending("Payment confirmation is pending", "pack_pending")
     if not record_pack_event(db, event, user_id, {"pack_id": pack_id}):
         db.commit(); return "duplicate"
     pack = db.get(QuestionPack, pack_id)
