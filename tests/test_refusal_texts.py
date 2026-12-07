@@ -355,8 +355,8 @@ class LavaRefusalTexts(Texts, unittest.TestCase):
             return httpx.Response(404, json={})
 
         self.network.side_effect = lambda method, path, **kwargs: REAL_LAVA_REQUEST(method, path, **kwargs)
-        with patch('modules.lava_client.httpx.Client',
-                   side_effect=lambda **kwargs: original(transport=httpx.MockTransport(handler))):
+        with lava_fixtures.lava_factory(
+                side_effect=lambda **kwargs: original(transport=httpx.MockTransport(handler))):
             first = self.checkout(self.other)
             second = self.checkout(self.other)
         self.refused(first, 502, PROVIDER_SILENT)
@@ -415,11 +415,15 @@ class LavaRefusalTexts(Texts, unittest.TestCase):
 # Lava provider client (DESIGN section 12.1): modules/lava_client.py
 # =============================================================================================
 class LavaClientRefusalTexts(Texts, unittest.TestCase):
+    def setUp(self):
+        lava_fixtures.reset_lava_state()
+        self.addCleanup(lava_fixtures.reset_lava_state)
+
     def call(self, response, method='POST', path='/api/v3/invoice'):
         original = httpx.Client
         handler = Mock(side_effect=response) if isinstance(response, Exception) else Mock(return_value=response)
         client = original(transport=httpx.MockTransport(handler))
-        with patch.dict(os.environ, lava_fixtures.ENV), patch('modules.lava_client.httpx.Client', return_value=client):
+        with patch.dict(os.environ, lava_fixtures.ENV), lava_fixtures.lava_factory(return_value=client):
             with self.assertRaises(HTTPException) as caught:
                 lava_client.request(method, path, json={})
         self.assertEqual(handler.call_count, 1)  # still no automatic retry

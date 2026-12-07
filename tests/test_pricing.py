@@ -198,6 +198,7 @@ def install_fakes(test, livemode=True):
         if method == 'DELETE':
             return None
         raise AssertionError('unexpected Lava call')
+    lf.reset_lava_state(); test.addCleanup(lf.reset_lava_state)
     network = patch('modules.lava_client.request', side_effect=lava)
     test.network = network.start()
     test.addCleanup(network.stop)
