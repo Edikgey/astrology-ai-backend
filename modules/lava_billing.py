@@ -181,6 +181,7 @@ def create_checkout(db, user_id, product="premium_month"):
         contract = api.external_id(response["id"])
         url = api.https_url(response["paymentUrl"])
         if response.get("amountTotal", {}).get("currency") != "RUB" or Decimal(str(response["amountTotal"]["amount"])) != subscription_amount(periodicity):
+            api.forget_offer(offer)
             raise ValueError("Unexpected invoice amount")
         locked_user(db, user_id)
         checkout = db.get(LavaCheckout, binding)
@@ -256,6 +257,7 @@ def create_pack_checkout(db, user_id, offer):
         url = api.https_url(response["paymentUrl"])
         if (response.get("amountTotal", {}).get("currency") != "RUB"
                 or Decimal(str(response["amountTotal"]["amount"])) != offers.LAVA_RUB["question_pack"]):
+            api.forget_offer(offer)
             raise ValueError("Unexpected invoice amount")
         locked_user(db, user_id)
         pack = db.get(QuestionPack, pack_id)
