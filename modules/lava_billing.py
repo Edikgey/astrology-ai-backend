@@ -91,6 +91,11 @@ def subscription_amount(periodicity):
     return offers.LAVA_RUB[offers.LAVA_SUBSCRIPTIONS[periodicity]]
 
 
+def pays_saved_term(paid, periodicity):
+    """The latest completed payment is the saved term's price in RUB; one check for both snapshot() stages."""
+    return Decimal(str(paid[1]["amount"])) == subscription_amount(periodicity) and paid[1]["currency"] == "RUB"
+
+
 def owns_checkout(db, user, checkout):
     # Historical superseded/abandoned attempts are still payable externally.
     if user.payment_provider not in (None, "lava"):
@@ -382,7 +387,8 @@ def parse_event(body):
 def snapshot(checkout):
     """Lava's subscription state; a failed check raises Refused with its reason code.
 
-    Paid (`status` or a recurrent payment COMPLETED): every check is strict. Unpaid (rule U, LAVA-HOOK-400
+    Paid (`status` or a recurrent payment COMPLETED): every check is strict, except that another `periodicity`
+    passes with a journal line when the payment is the saved term's amount in RUB (LAVA-PAID DESIGN §2). Unpaid (rule U, LAVA-HOOK-400
     DESIGN §2.2): an abandoned first payment has no live subscription, so `buyer.email` is compared only when
     present, another `periodicity` is only journalled (LAVA-PERIOD DESIGN §2), and a missing or undocumented
     `subscriptionStatus` becomes FAILED only when `status` is FAILED, else None (not final). An unpaid answer can
@@ -412,7 +418,11 @@ def snapshot(checkout):
         shown = value.get("periodicity")
         named = {"periodicity": closed_periodicity(shown), "saved": closed_periodicity(checkout.periodicity)}
         if paid and ("periodicity" not in value or shown != checkout.periodicity):
-            raise ValueError()
+            # Lava's periodicity is an unreliable witness (LAVA-PAID DESIGN §2): the saved term's amount decides;
+            # otherwise the old refusal with P and S.
+            if not pays_saved_term(paid, checkout.periodicity):
+                raise ValueError()
+            refusal_logger.warning("Lava paid periodicity mismatch %s", json.dumps(named))
         if not paid and shown is not None and shown != checkout.periodicity:
             # Not a refusal: access and the saved periodicity stay untouched; the line names what Lava showed.
             refusal_logger.warning("Lava unpaid periodicity mismatch %s", json.dumps(named))
@@ -429,7 +439,7 @@ def snapshot(checkout):
         cancelled = utc(value["cancelledAt"]) if value.get("cancelledAt") else None
         terminated = utc(value["terminatedAt"]) if value.get("terminatedAt") else None
         stage = "subscription_amount"
-        if paid and (Decimal(str(paid[1]["amount"])) != subscription_amount(checkout.periodicity) or paid[1]["currency"] != "RUB"):
+        if paid and not pays_saved_term(paid, checkout.periodicity):
             raise ValueError()
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
         raise Refused(stage, **named) from None
