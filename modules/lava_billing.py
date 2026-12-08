@@ -47,12 +47,17 @@ REFUSAL_REASONS = frozenset({
     "paid_period_missing", "record_invalid", "provider_unavailable", "invoice_invalid", "unclassified"})
 
 
-class Refused(ValueError):
-    """A failed check with its reason code; only the code is ever logged, never a message or a value."""
+# Documented `Periodicity` values (LAVA-PERIOD DESIGN §2): a journal line names one of these, null or "other".
+LAVA_PERIODICITIES = frozenset({"ONE_TIME", "MONTHLY", "PERIOD_90_DAYS", "PERIOD_180_DAYS", "PERIOD_YEAR"})
 
-    def __init__(self, reason):
+
+class Refused(ValueError):
+    """A failed check with its reason code; only the code and closed `fields` are ever logged, never a message."""
+
+    def __init__(self, reason, **fields):
         super().__init__(reason)
         self.reason = reason
+        self.fields = fields  # closed values only, set by snapshot() on the periodicity check
 
 
 class Pending(HTTPException):
@@ -67,12 +72,19 @@ def closed_reason(reason):
     return reason if reason in REFUSAL_REASONS else "unclassified"
 
 
-def webhook_refused(body, http_status, reason):
-    """One line per refused delivery: event type, status and reason only (no ids, email, amounts or body)."""
+def closed_periodicity(value):
+    """A periodicity for a journal line: a documented value as is, None as null, anything else "other"."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in LAVA_PERIODICITIES else "other"
+
+
+def webhook_refused(body, http_status, reason, fields=None):
+    """One line per refused delivery: event type, status, reason and closed `fields` (no ids, email, amounts or body)."""
     kind = (body.get("event_type") or body.get("eventType")) if isinstance(body, dict) else None
     refusal_logger.warning("Lava webhook refused %s", json.dumps({
         "event_type": kind if isinstance(kind, str) and kind in EVENTS else "other",
-        "http_status": http_status, "reason": closed_reason(reason)}))
+        "http_status": http_status, "reason": closed_reason(reason), **(fields or {})}))
 
 
 def subscription_amount(periodicity):
@@ -142,7 +154,7 @@ def reconcile_checkout(db, user_id):
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as error:
         # snapshot() names its failed check; anything else failed on the invoice read above.
         refusal_logger.warning("Lava checkout refused %s", json.dumps({
-            "reason": closed_reason(getattr(error, "reason", "invoice_invalid"))}))
+            "reason": closed_reason(getattr(error, "reason", "invoice_invalid")), **getattr(error, "fields", {})}))
         raise HTTPException(502, CHECKOUT_UNKNOWN) from None
     user = locked_user(db, user_id)
     checkout = db.get(LavaCheckout, binding)
@@ -371,12 +383,13 @@ def snapshot(checkout):
     """Lava's subscription state; a failed check raises Refused with its reason code.
 
     Paid (`status` or a recurrent payment COMPLETED): every check is strict. Unpaid (rule U, LAVA-HOOK-400
-    DESIGN §2.2): an abandoned first payment has no live subscription, so `buyer.email` and `periodicity` are
-    compared only when present, and a missing or undocumented `subscriptionStatus` becomes FAILED only when
-    `status` is FAILED, else None (not final). An unpaid answer can only ever fail the attempt, never grant access.
+    DESIGN §2.2): an abandoned first payment has no live subscription, so `buyer.email` is compared only when
+    present, another `periodicity` is only journalled (LAVA-PERIOD DESIGN §2), and a missing or undocumented
+    `subscriptionStatus` becomes FAILED only when `status` is FAILED, else None (not final). An unpaid answer can
+    only ever fail the attempt, never grant access.
     """
     value = api.request("GET", "/api/v1/subscriptions/" + checkout.contract_id)
-    stage = "subscription_id"
+    stage, named = "subscription_id", {}
     try:
         if api.external_id(value["id"]) != checkout.contract_id:
             raise ValueError()
@@ -396,9 +409,14 @@ def snapshot(checkout):
         if (paid or buyer is not None) and buyer != checkout.buyer_email:
             raise ValueError()
         stage = "subscription_periodicity"
-        periodicity = value["periodicity"] if paid else value.get("periodicity")
-        if (paid or periodicity is not None) and periodicity != checkout.periodicity:
+        shown = value.get("periodicity")
+        named = {"periodicity": closed_periodicity(shown), "saved": closed_periodicity(checkout.periodicity)}
+        if paid and ("periodicity" not in value or shown != checkout.periodicity):
             raise ValueError()
+        if not paid and shown is not None and shown != checkout.periodicity:
+            # Not a refusal: access and the saved periodicity stay untouched; the line names what Lava showed.
+            refusal_logger.warning("Lava unpaid periodicity mismatch %s", json.dumps(named))
+        named = {}  # the fields belong to this check only
         stage = "subscription_status"
         status = value["subscriptionStatus"] if paid else value.get("subscriptionStatus")
         if status not in ("ACTIVE", "CANCELLED", "FAILED"):
@@ -414,7 +432,7 @@ def snapshot(checkout):
         if paid and (Decimal(str(paid[1]["amount"])) != subscription_amount(checkout.periodicity) or paid[1]["currency"] != "RUB"):
             raise ValueError()
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
-        raise Refused(stage) from None
+        raise Refused(stage, **named) from None
     return dict(paid=paid[0] if paid else None, end=end, cancelled=cancelled,
                 terminated=terminated, status=status, completed_ids=completed_ids)
 
@@ -588,7 +606,7 @@ def process_event(db, body):
         raise
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as error:
         db.rollback()
-        webhook_refused(body, 400, getattr(error, "reason", stage))
+        webhook_refused(body, 400, getattr(error, "reason", stage), getattr(error, "fields", None))
         if owner_checked and user_id:
             capture_payment_failure(db, user_id, "lava", "confirmation", "payment_failed:confirmation:" + event["key"])
         raise HTTPException(400, "Invalid or unverified Lava event") from None
