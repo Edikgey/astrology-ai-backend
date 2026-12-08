@@ -1164,9 +1164,30 @@ class PricingBE10LavaAnnualTests(PricingBase):
             self.assertEqual((user.plan, user.payment_provider, user.current_period_end), ('premium', 'lava', self.year_end))
         self.assertEqual(self.interval(2), 'year')
 
-    def test_be10_snapshot_with_other_periodicity_is_400(self):
+    # LAVA-PAID DESIGN §6.5 (was test_be10_snapshot_with_other_periodicity_is_400): the saved year amount proves the year.
+    def assert_paid_year_granted(self, shown, written):
         contract = self.annual_contract()
-        self.lava_subscriptions[contract]['periodicity'] = 'MONTHLY'
+        self.lava_subscriptions[contract]['periodicity'] = shown
+        with self.assertLogs('lava.refusals', 'WARNING') as logged:
+            response = self.send_lava(self.lava_event(contract, ANNUAL_PRODUCT, LAVA_ANNUAL_RUB, 'subscription-active', at=self.start))
+        self.assertEqual(response.status_code, 200, (response.text, logged.output))
+        with self.sessions() as db:
+            user = db.get(User, 2)
+            self.assertEqual((user.plan, user.payment_provider, user.current_period_end), ('premium', 'lava', self.year_end))
+        self.assertEqual(self.interval(2), 'year')
+        self.assertEqual(lf.refusals(logged.records, lf.PAID_MISMATCH), [{'periodicity': written, 'saved': 'PERIOD_YEAR'}])
+        self.assertEqual(len(logged.records), 1, logged.output)
+
+    def test_be10_paid_year_with_other_periodicity_grants_the_year(self):
+        self.assert_paid_year_granted('MONTHLY', 'MONTHLY')
+
+    def test_be10_paid_year_with_unlisted_periodicity_grants_the_year(self):
+        self.assert_paid_year_granted('PERIOD_12_MONTHS', 'other')  # outside the documented list, as on 08.12
+
+    def test_be10_month_payment_never_grants_a_year(self):
+        # Guard (green on affade9): the month's amount proves nothing about a saved year.
+        contract = self.annual_contract()
+        self.lava_subscriptions[contract].update(periodicity='MONTHLY', receipt={'amount': LAVA_MONTH_RUB, 'currency': 'RUB'})
         response = self.send_lava(self.lava_event(contract, ANNUAL_PRODUCT, LAVA_ANNUAL_RUB, 'subscription-active', at=self.start))
         self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(self.usage_of(self.other)['plan'], 'free')

@@ -833,6 +833,59 @@ class Metrics2LavaWebhookTests(Metrics2Base):
         self.assertEqual(self.send(self.event()).status_code, 400)
         self.assertEqual([self.core(row) for row in self.events('payment_failed')], [{'provider': 'lava', 'stage': 'confirmation'}])
 
+    # B15 (LAVA-PAID DESIGN §4, §6.7-8): subscription_started, one per contract, only with the first grant -
+    def assert_one_subscription_started(self):
+        rows = self.events('subscription_started')
+        self.assertEqual([(row['user_id'], self.core(row)) for row in rows], [(1, {'provider': 'lava'})])
+
+    def assert_started_once_over_lifecycle(self):
+        value = self.event()
+        response = self.send(value)
+        self.assertEqual((response.status_code, response.json().get('outcome')), (200, 'processed'), response.text)
+        self.assert_one_subscription_started()
+        self.assertEqual(self.send(value).json()['outcome'], 'duplicate')
+        self.assert_one_subscription_started()
+        # renewal, then cancellation
+        self.snapshot['recurrentPayments'] = [{'id': lava_fx.RENEWAL, 'datetime': lava_fx.iso(self.end),
+                                               'status': 'COMPLETED', 'amount': 799, 'currency': 'RUB'}]
+        self.snapshot['expiredAt'] = lava_fx.iso(self.end + timedelta(days=28))
+        response = self.send(self.event('subscription.recurring.payment.success', self.end))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assert_one_subscription_started()
+        self.snapshot.update(subscriptionStatus='CANCELLED', cancelledAt=lava_fx.iso(datetime.utcnow()))
+        response = self.send(self.event('subscription.cancelled'))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assert_one_subscription_started()
+
+    def test_b15_lava_subscription_started_once_per_contract(self):
+        self.choose(owner=self.owner)
+        self.assert_started_once_over_lifecycle()
+
+    def test_b15_lava_subscription_started_with_other_periodicity(self):
+        self.choose(owner=self.owner)
+        self.snapshot['periodicity'] = 'PERIOD_YEAR'  # saved MONTHLY, the payment is 799
+        self.assert_started_once_over_lifecycle()
+
+    def test_b15_no_subscription_started_without_grant(self):
+        # Guard (green on affade9): a refusal, the pay button and an unpaid answer never start a subscription.
+        self.choose(owner=self.owner)
+        self.snapshot.update(periodicity='PERIOD_YEAR', receipt={'amount': 4790, 'currency': 'RUB'})
+        self.assertEqual(self.send(self.event()).status_code, 400)
+        self.failed_snapshot()  # the invoice reads FAILED, yet a renewal of the saved amount was paid
+        self.snapshot['recurrentPayments'] = [{'id': lava_fx.RENEWAL, 'datetime': lava_fx.iso(self.start),
+                                               'status': 'COMPLETED', 'amount': 799, 'currency': 'RUB'}]
+        response = self.client.post('/payments/lava/checkout', headers=self.owner)
+        self.assertIn(response.status_code, (409, 502), response.text)  # 502 on affade9, 409 after the fix
+        self.assertEqual(self.events('subscription_started'), [])
+        self.snapshot.update(periodicity='MONTHLY', recurrentPayments=[])
+        response = self.send(self.event('payment.failed'))
+        self.assertEqual((response.status_code, response.json().get('outcome')), (200, 'processed'), response.text)
+        self.assertEqual(self.events('subscription_started'), [])
+        with self.sessions() as db:
+            self.assertIsNone(db.get(LavaCheckout, 'bound').paid_at)
+        # positive control: the outbox does receive facts of this account
+        self.assertIn('first_payment', [row['properties']['stage'] for row in self.events('payment_failed')])
+
     # B10 (guard) ---------------------------------------------------------
     def test_b10_analytics_failure_does_not_change_lava_result(self):
         self.choose(owner=self.owner)

@@ -372,7 +372,7 @@ def observe_flush(db, _):
     if not enabled():
         return
     try:
-        from database.queries import User, NatalChart, Relationship, Feedback, GPTUsage, BillingPeriod, QuestionPack
+        from database.queries import User, NatalChart, Relationship, Feedback, GPTUsage, BillingPeriod, QuestionPack, LavaCheckout
         facts = db.info.setdefault('lunaria_analytics_facts', [])
         ctx = context.get()
         if ctx and ctx.get('interactive') and not ctx.get('visitor_id'):
@@ -405,6 +405,11 @@ def observe_flush(db, _):
                 fact(row.user_id, 'billing_period_paid', {'provider': row.provider}, f'paid:{row.id}')
             elif isinstance(row, QuestionPack) and row.state == 'paid' and state.attrs.state.history.has_changes():
                 fact(row.user_id, 'question_pack_purchased', {'provider': row.provider}, f'pack:{row.id}')
+            elif (isinstance(row, LavaCheckout) and row.paid_at is not None
+                    and list(state.attrs.paid_at.history.deleted) == [None]):
+                # Only apply_snapshot sets paid_at, on a Premium grant; its first value (loaded None before) happens
+                # once per contract. Key scheme of Stripe's first period, so a repeat is never enqueued twice.
+                fact(row.user_id, 'subscription_started', {'provider': 'lava'}, f'subscription:lava:{row.contract_id}')
             elif isinstance(row, User):
                 provider = row.payment_provider or next(iter(state.attrs.payment_provider.history.deleted), None)
                 if (provider in ('stripe', 'lava') and row.current_period_interval == 'year'
