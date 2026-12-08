@@ -58,7 +58,8 @@ def add_months(anchor, months):
 
 
 def year_window(start, end, now):
-    """Monthly window of an annual period (owner decision 28: 300 in each month of the year).
+    """Monthly window of an annual period (owner decision 28: the Premium limit
+    from PLAN_LIMITS applies in each month of the year).
 
     Windows always count from the anchor (31 Jan, 28/29 Feb, 31 Mar); a remainder shorter
     than a month joins the last window. Server clock, naive UTC.
