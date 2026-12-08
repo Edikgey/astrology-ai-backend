@@ -32,7 +32,7 @@ class SubscriptionAccessTests(unittest.TestCase):
             state = self.client.get("/account/usage", headers=self.owner).json()
             self.assertEqual(state["plan"], "premium")
             self.assertEqual(state["gpt_messages_used"], 1)
-            self.assertEqual(state["gpt_messages_available"], 299)
+            self.assertEqual(state["gpt_messages_available"], 999)
             self.assertFalse(state["can_manage_subscription"])
         with self.sessions() as db:
             user = usage.locked_user(db, 1)

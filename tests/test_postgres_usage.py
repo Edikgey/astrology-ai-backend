@@ -270,7 +270,7 @@ class PostgreSQLUsageTests(unittest.TestCase):
             self.assertEqual(usage.account_usage(db, 1)["gpt_messages_reserved"], 0)
 
     def test_two_connections_cannot_both_reserve_last_free_or_premium_slot(self):
-        for plan, seed_count in [("free", 8), ("premium", 299)]:
+        for plan, seed_count in [("free", 8), ("premium", 999)]:
             with self.subTest(plan=plan):
                 now = datetime.utcnow()
                 start, end = now - timedelta(days=1), now + timedelta(days=29)

@@ -133,7 +133,7 @@ class UsageTests(unittest.TestCase):
         start = datetime.utcnow() - timedelta(days=1)
         end = start + timedelta(days=30)
         self.premium(start, end)
-        self.seed_usage(299, "premium", start, end)
+        self.seed_usage(999, "premium", start, end)
         self.seed_usage(4, "premium", start - timedelta(days=30), start)
         chart_id = self.chart(related=False)
         with patch("api.endpoints.ChartInterpreter") as interpreter:
@@ -142,11 +142,11 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(self.ask(chart_id).status_code, 409)
             self.assertEqual(interpreter.call_count, 1)
         state = self.state()
-        self.assertEqual((state["plan"], state["gpt_messages_used"], state["gpt_messages_limit"]), ("premium", 300, 300))
+        self.assertEqual((state["plan"], state["gpt_messages_used"], state["gpt_messages_limit"]), ("premium", 1000, 1000))
         self.assertEqual(state["gpt_limit_type"], "billing_period")
         self.assertEqual(state["saved_charts_limit"], 10)
         self.premium(start, end + timedelta(days=1))
-        self.assertEqual(self.state()["gpt_messages_used"], 300)
+        self.assertEqual(self.state()["gpt_messages_used"], 1000)
         new_start = end + timedelta(days=1)
         self.premium(new_start, new_start + timedelta(days=30))
         with patch("modules.usage.utcnow", return_value=new_start + timedelta(seconds=1)):
@@ -156,7 +156,7 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(self.ask(chart_id).status_code, 200)
         with self.sessions() as db:
             usage.set_plan(db, 1, "free")
-        self.assertEqual(self.state()["gpt_messages_used"], 305)
+        self.assertEqual(self.state()["gpt_messages_used"], 1005)
 
     def test_premium_missing_future_expired_or_inverted_period_fails_closed(self):
         chart_id = self.chart(related=False)
