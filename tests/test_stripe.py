@@ -114,7 +114,7 @@ class StripeTests(unittest.TestCase):
         value = event()
         self.assertEqual(self.send(value).status_code, 200)
         state = self.state()
-        self.assertEqual((state['plan'], state['gpt_messages_limit'], state['saved_charts_limit']), ('premium', 300, 10))
+        self.assertEqual((state['plan'], state['gpt_messages_limit'], state['saved_charts_limit']), ('premium', 1000, 10))
         with self.sessions() as db:
             db.add(GPTUsage(user_id=1, chart_id=1, status='succeeded', plan='premium', period_start=self.start, period_end=self.end)); db.commit()
         self.assertEqual(self.send(value).json()['outcome'], 'duplicate')
@@ -342,7 +342,7 @@ class StripeTests(unittest.TestCase):
         self.send(); self.sub['cancel_at'] = timestamp(self.end)
         self.send(event('customer.subscription.updated', SUB))
         state = self.state()
-        self.assertEqual((state['plan'], state['gpt_messages_limit'], state['saved_charts_limit']), ('premium', 300, 10))
+        self.assertEqual((state['plan'], state['gpt_messages_limit'], state['saved_charts_limit']), ('premium', 1000, 10))
         self.assertTrue(state['can_manage_subscription']); self.assertTrue(state['cancel_at_period_end'])
         self.assertTrue(state['scheduled_cancel_at'])
         self.assertEqual(self.client.post('/payments/stripe/portal', headers=self.owner).status_code, 200)

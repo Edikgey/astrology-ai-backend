@@ -62,7 +62,7 @@ class StripeSDKContractTests(unittest.TestCase):
         r = self.send(sf.event())
         self.assertEqual(r.status_code,200,r.text)
         state = self.client.get('/account/usage',headers=self.other).json()
-        self.assertEqual((state['plan'],state['gpt_messages_limit']),('premium',300))
+        self.assertEqual((state['plan'],state['gpt_messages_limit']),('premium',1000))
         self.assertEqual(self.client.post('/payments/stripe/portal',headers=self.other).status_code,200)
         with self.sessions() as db:
             self.assertTrue(db.query(BillingPeriod).one().applied)

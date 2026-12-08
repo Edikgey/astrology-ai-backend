@@ -71,16 +71,16 @@ class FreeBetaTests(unittest.TestCase):
         self.assertEqual(result['count'],11)
         self.assertIsNone(result['limit'])
 
-    def test_chat_exceeds_ten_and_three_hundred_while_accounting_is_preserved(self):
+    def test_chat_exceeds_ten_and_one_thousand_while_accounting_is_preserved(self):
         chart_id=self.chart(related=False)
-        self.seed_usage(301)
+        self.seed_usage(1001)
         with patch('api.endpoints.ChartInterpreter') as provider:
             provider.return_value.ask_gpt=AsyncMock(return_value='Synthetic beta answer')
             response=self.ask(chart_id)
             self.assertEqual(response.status_code,200,response.text)
-        self.assertEqual(self.state()['gpt_messages_used'],302)
+        self.assertEqual(self.state()['gpt_messages_used'],1002)
         with self.sessions() as db:
-            self.assertEqual(db.query(GPTUsage).filter_by(status='succeeded').count(),302)
+            self.assertEqual(db.query(GPTUsage).filter_by(status='succeeded').count(),1002)
             self.assertEqual(db.get(User,1).plan,'free')
 
     def test_expired_premium_period_does_not_block_beta_or_change_subscription(self):

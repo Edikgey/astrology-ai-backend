@@ -1,7 +1,7 @@
 # Stripe and Lava billing
 
 Stripe is the international provider: MyLunaria AI Premium costs USD 9.99 per
-calendar billing month, quantity one, with 300 successful AI questions and ten
+calendar billing month, quantity one, with 1000 successful AI questions and ten
 saved natal charts. Free remains three charts and ten lifetime successful AI
 questions. Questions across natal and relationship conversations share the
 account quota. There is no trial, metered usage, promotion code or plan switching
@@ -99,7 +99,7 @@ stripe_checkouts.price_id; NULL is the month), Lava a separate subscription offe
 (PERIOD_YEAR, stored as lava_checkouts.periodicity). A paid period is granted only
 for the plan that was bought; a grant writes users.current_period_interval
 (month/year), losing Premium clears it, NULL behaves as before. The annual quota is
-300 questions in each month of the year: windows count from the period start
+1000 questions in each month of the year: windows count from the period start
 (31 Jan, 28/29 Feb, 31 Mar), a remainder shorter than a month joins the last window,
 rows are counted by their server creation time. Switching plan while a Stripe
 session of the other plan is open expires that session once (idempotency key, no

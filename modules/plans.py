@@ -15,7 +15,7 @@ class PlanLimits:
 
 PLAN_LIMITS = {
     "free": PlanLimits(3, 10, "lifetime"),
-    "premium": PlanLimits(10, 300, "billing_period"),
+    "premium": PlanLimits(10, 1000, "billing_period"),
 }
 
 

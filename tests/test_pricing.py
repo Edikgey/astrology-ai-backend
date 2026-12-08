@@ -2,7 +2,7 @@
 
 Source: tasks/PRICING-1/DESIGN.md @ 70408f8 (§2 packs, §3 annual variant A, §4 API and analytics, §5 names,
 §9 BE-1..BE-13, §10 slice 0) and DECISIONS №28: annual $69.99 / 4 790 ₽, pack +50 questions $4.99 / 399 ₽,
-annual = 300 questions in each month of the year, packs never expire, refund/dispute removes only the unused
+annual = 1000 questions in each month of the year (№59), packs never expire, refund/dispute removes only the unused
 remainder, no trial, monthly unchanged ($9.99 / 799 ₽).
 
 Real API, real billing and quota modules, isolated SQLite. Fakes only: Stripe objects come from a Mock client
@@ -564,25 +564,25 @@ class PricingBE1SpendingOrderTests(PricingBase):
         detail = self.refused()
         self.assertEqual((detail['code'], detail['message']), ('GPT_LIMIT_REACHED', 'Достигнут лимит GPT-сообщений аккаунта.'))
 
-    def test_be1_premium_299_of_300_uses_premium_first(self):
+    def test_be1_premium_999_of_1000_uses_premium_first(self):
         self.premium()
         pack = self.seed_pack()
-        self.seed_usage(299, plan='premium', start=self.pstart, end=self.pend)
+        self.seed_usage(999, plan='premium', start=self.pstart, end=self.pend)
         self.spend()
-        self.assertEqual((self.pack_uses(pack), self.plan_uses()), (0, 300))
+        self.assertEqual((self.pack_uses(pack), self.plan_uses()), (0, 1000))
 
-    def test_be1_premium_300_of_300_uses_the_pack_and_premium_count_stays(self):
+    def test_be1_premium_1000_of_1000_uses_the_pack_and_premium_count_stays(self):
         self.premium()
         pack = self.seed_pack()
-        self.seed_usage(300, plan='premium', start=self.pstart, end=self.pend)
+        self.seed_usage(1000, plan='premium', start=self.pstart, end=self.pend)
         self.spend()
         self.assertEqual(self.pack_uses(pack), 1)
         state = self.usage_of(self.owner)
-        self.assertEqual((state['gpt_messages_used'], state['pack_questions_remaining']), (300, PACK_SIZE - 1))
+        self.assertEqual((state['gpt_messages_used'], state['pack_questions_remaining']), (1000, PACK_SIZE - 1))
 
-    def test_be1_guard_premium_300_of_300_without_pack_refusal_unchanged(self):
+    def test_be1_guard_premium_1000_of_1000_without_pack_refusal_unchanged(self):
         self.premium()
-        self.seed_usage(300, plan='premium', start=self.pstart, end=self.pend)
+        self.seed_usage(1000, plan='premium', start=self.pstart, end=self.pend)
         self.assertEqual(self.refused()['code'], 'GPT_LIMIT_REACHED')
 
     def test_be1_invalid_premium_period_uses_the_pack(self):
@@ -670,12 +670,12 @@ class PricingBE2TwoPacksTests(PricingBase):
 
     def test_be2_premium_count_unchanged_by_pack_questions(self):
         self.premium()
-        self.seed_usage(300, plan='premium', start=self.pstart, end=self.pend)
+        self.seed_usage(1000, plan='premium', start=self.pstart, end=self.pend)
         old, young = self.two_packs()
         for _ in range(3):
             self.spend()
         state = self.usage_of(self.owner)
-        self.assertEqual((state['gpt_messages_used'], state['gpt_messages_available'], state['pack_questions_remaining']), (300, 0, 1))
+        self.assertEqual((state['gpt_messages_used'], state['gpt_messages_available'], state['pack_questions_remaining']), (1000, 0, 1))
 
 
 # =========================================================================== BE-4 — Stripe pack, exactly one grant (sequential)
@@ -1054,7 +1054,7 @@ class PricingBE9StripeAnnualTests(PricingBase):
             self.assertEqual(db.query(BillingPeriod).one().period_end, self.year_end)
         self.assertEqual(self.interval(1), 'year')
         state = self.usage_of(self.owner)
-        self.assertEqual((state['plan_interval'], state['gpt_messages_limit']), ('year', 300))
+        self.assertEqual((state['plan_interval'], state['gpt_messages_limit']), ('year', 1000))
 
     def test_be9_monthly_price_on_annual_checkout_is_400(self):
         self.bind_subscription(price_id=ANNUAL_PRICE)
@@ -1626,7 +1626,7 @@ class PayLavaSwitchTests(PricingBase):
                                      'paid': 1, 'outcome': 'processed'})
 
 
-# =========================================================================== BE-11 — annual quota, variant A (300 in each month)
+# =========================================================================== BE-11 — annual quota, variant A (1000 in each month)
 class PricingBE11AnnualQuotaTests(PricingBase):
     def year_user(self, anchor, end=None):
         self.anchor, self.year_end = anchor, end or anchor.replace(year=anchor.year + 1)
@@ -1645,47 +1645,47 @@ class PricingBE11AnnualQuotaTests(PricingBase):
         with self.at(moment), self.sessions() as db:
             return usage.account_usage(db, 1)
 
-    def test_be11_window_boundary_resets_to_300(self):
+    def test_be11_window_boundary_resets_to_1000(self):
         self.year_user(datetime(2027, 1, 31, 10, 0, 0))
-        self.seed_year(300, datetime(2027, 2, 1, 12, 0, 0))
+        self.seed_year(1000, datetime(2027, 2, 1, 12, 0, 0))
         before = self.state_at(datetime(2027, 2, 28, 9, 59, 59))
-        self.assertEqual((before['gpt_messages_used'], before['gpt_messages_available']), (300, 0))
+        self.assertEqual((before['gpt_messages_used'], before['gpt_messages_available']), (1000, 0))
         self.assertEqual(parse_dt(before['gpt_messages_reset_at']), datetime(2027, 2, 28, 10, 0, 0))
         with self.at(datetime(2027, 2, 28, 9, 59, 59)):
             self.assertEqual(self.refused()['code'], 'GPT_LIMIT_REACHED')
         after = self.state_at(datetime(2027, 2, 28, 10, 0, 0))
-        self.assertEqual((after['gpt_messages_used'], after['gpt_messages_available'], after['gpt_messages_limit']), (0, 300, 300))
+        self.assertEqual((after['gpt_messages_used'], after['gpt_messages_available'], after['gpt_messages_limit']), (0, 1000, 1000))
         with self.at(datetime(2027, 2, 28, 10, 0, 0)):
             self.spend()
 
     def test_be11_windows_always_count_from_the_31st_anchor(self):
         self.year_user(datetime(2027, 1, 31, 10, 0, 0))
-        self.seed_year(300, datetime(2027, 3, 1, 12, 0, 0))  # window 2: 28 Feb 10:00 .. 31 Mar 10:00
+        self.seed_year(1000, datetime(2027, 3, 1, 12, 0, 0))  # window 2: 28 Feb 10:00 .. 31 Mar 10:00
         self.assertEqual(self.state_at(datetime(2027, 3, 28, 10, 0, 0))['gpt_messages_available'], 0)  # not chained from 28 Feb
         self.assertEqual(self.state_at(datetime(2027, 3, 31, 9, 59, 59))['gpt_messages_available'], 0)
-        self.assertEqual(self.state_at(datetime(2027, 3, 31, 10, 0, 0))['gpt_messages_available'], 300)
+        self.assertEqual(self.state_at(datetime(2027, 3, 31, 10, 0, 0))['gpt_messages_available'], 1000)
 
     def test_be11_leap_year_window_ends_on_29_february(self):
         self.year_user(datetime(2028, 1, 31, 10, 0, 0))
-        self.seed_year(300, datetime(2028, 2, 10, 0, 0, 0))
+        self.seed_year(1000, datetime(2028, 2, 10, 0, 0, 0))
         state = self.state_at(datetime(2028, 2, 29, 9, 59, 59))
         self.assertEqual(state['gpt_messages_available'], 0)
         self.assertEqual(parse_dt(state['gpt_messages_reset_at']), datetime(2028, 2, 29, 10, 0, 0))
-        self.assertEqual(self.state_at(datetime(2028, 2, 29, 10, 0, 0))['gpt_messages_available'], 300)
+        self.assertEqual(self.state_at(datetime(2028, 2, 29, 10, 0, 0))['gpt_messages_available'], 1000)
 
     def test_be11_reservation_before_boundary_counts_in_its_own_window(self):
         self.year_user(datetime(2027, 1, 31, 10, 0, 0))
-        self.seed_year(299, datetime(2027, 2, 1, 12, 0, 0))
+        self.seed_year(999, datetime(2027, 2, 1, 12, 0, 0))
         with self.at(datetime(2027, 2, 28, 9, 59, 59)):
             reservation = self.reserve()
         with self.at(datetime(2027, 2, 28, 10, 0, 1)):
             self.finalize(reservation)
-        self.assertEqual(self.state_at(datetime(2027, 2, 28, 10, 0, 1))['gpt_messages_available'], 300)
-        self.assertEqual(self.state_at(datetime(2027, 2, 28, 9, 59, 59))['gpt_messages_used'], 300)
+        self.assertEqual(self.state_at(datetime(2027, 2, 28, 10, 0, 1))['gpt_messages_available'], 1000)
+        self.assertEqual(self.state_at(datetime(2027, 2, 28, 9, 59, 59))['gpt_messages_used'], 1000)
 
     def test_be11_remainder_shorter_than_a_month_joins_the_last_window(self):
         self.year_user(datetime(2027, 1, 31, 10, 0, 0), end=datetime(2028, 2, 2, 10, 0, 0))
-        self.seed_year(300, datetime(2028, 1, 5, 0, 0, 0))  # window 12: 31 Dec 2027 10:00 .. 2 Feb 2028 10:00
+        self.seed_year(1000, datetime(2028, 1, 5, 0, 0, 0))  # window 12: 31 Dec 2027 10:00 .. 2 Feb 2028 10:00
         self.assertEqual(self.state_at(datetime(2028, 2, 1, 0, 0, 0))['gpt_messages_available'], 0)
 
     def test_be11_rows_keep_the_year_start_as_period_identity(self):
@@ -1696,22 +1696,63 @@ class PricingBE11AnnualQuotaTests(PricingBase):
             row = db.query(GPTUsage).filter_by(user_id=1, status='succeeded').one()
             self.assertEqual((row.period_start, row.period_end), (self.anchor, self.year_end))
 
-    def test_be11_month_interval_is_300_per_period(self):
+    def test_be11_month_interval_is_1000_per_period(self):
         self.premium()
         self.set_interval(1, 'month')
-        self.seed_usage(300, plan='premium', start=self.pstart, end=self.pend, created_at=self.pstart)
+        self.seed_usage(1000, plan='premium', start=self.pstart, end=self.pend, created_at=self.pstart)
         state = self.usage_of(self.owner)
         self.assertEqual((state['gpt_messages_available'], state['plan_interval']), (0, 'month'))
         self.assertEqual(parse_dt(state['gpt_messages_reset_at']), self.pend)
 
-    def test_be11_guard_null_interval_is_300_per_period(self):
-        # GUARD: manual Premium and rows before renewal (interval NULL) keep today's 300 per paid period.
+    def test_be11_guard_null_interval_is_1000_per_period(self):
+        # GUARD: manual Premium and rows before renewal (interval NULL) get the plan's 1000 per paid period.
         now = datetime.utcnow()
         self.premium(start=now - timedelta(days=40), end=now + timedelta(days=20))
-        self.seed_usage(150, plan='premium', start=self.pstart, end=self.pend, created_at=now - timedelta(days=39))
-        self.seed_usage(150, plan='premium', start=self.pstart, end=self.pend, created_at=now - timedelta(days=1))
+        self.seed_usage(500, plan='premium', start=self.pstart, end=self.pend, created_at=now - timedelta(days=39))
+        self.seed_usage(500, plan='premium', start=self.pstart, end=self.pend, created_at=now - timedelta(days=1))
         state = self.usage_of(self.owner)
-        self.assertEqual((state['gpt_messages_used'], state['gpt_messages_available'], state['gpt_messages_limit']), (300, 0, 300))
+        self.assertEqual((state['gpt_messages_used'], state['gpt_messages_available'], state['gpt_messages_limit']), (1000, 0, 1000))
+
+
+# =========================================================================== PREMIUM-1000 — 1000 questions per paid period
+class PricingPremium1000Tests(PricingBase):
+    # DECISIONS №59, tasks/PREMIUM-1000/DESIGN.md §6. The numbers are literals on purpose: a test that read
+    # PLAN_LIMITS would not notice a wrong limit.
+    def test_p1000_usage_shows_1000_for_premium_month(self):
+        self.premium()
+        self.set_interval(1, 'month')
+        state = self.usage_of(self.owner)
+        self.assertEqual((state['gpt_messages_limit'], state['gpt_messages_available'], state['gpt_limit_type']),
+                         (1000, 1000, 'billing_period'))
+
+    def test_p1000_period_with_300_used_gets_700_without_reset(self):
+        self.premium()
+        self.seed_usage(300, plan='premium', start=self.pstart, end=self.pend)
+        state = self.usage_of(self.owner)
+        self.assertEqual((state['gpt_messages_used'], state['gpt_messages_available']), (300, 700))
+        with self.sessions() as db:
+            self.assertEqual(db.get(User, 1).current_period_start, self.pstart)
+            rows = db.query(GPTUsage).filter_by(user_id=1).all()
+            self.assertEqual(len(rows), 300)
+            self.assertEqual({(r.status, r.plan, r.period_start, r.period_end) for r in rows},
+                             {('succeeded', 'premium', self.pstart, self.pend)})
+
+    def test_p1000_last_slot_999_then_refusal_names_1000(self):
+        self.premium()
+        self.seed_usage(999, plan='premium', start=self.pstart, end=self.pend)
+        self.spend()
+        detail = self.refused()
+        self.assertEqual((detail['code'], detail['limit'], detail['used']), ('GPT_LIMIT_REACHED', 1000, 1000))
+
+    def test_p1000_guard_free_beta_charts_unchanged(self):
+        # GUARD: green before and after - the free plan, the beta and the Premium chart limit do not move.
+        free = self.usage_of(self.other)
+        self.assertEqual((free['gpt_messages_limit'], free['gpt_limit_type']), (10, 'lifetime'))
+        self.premium()
+        self.assertEqual(self.usage_of(self.owner)['saved_charts_limit'], 10)
+        with patch.dict(os.environ, {FLAG: 'true'}):
+            beta = self.usage_of(self.owner)
+        self.assertEqual((beta['gpt_messages_limit'], beta['gpt_limit_type']), (None, 'unlimited'))
 
 
 # =========================================================================== BE-12 — /account/usage and /public-config

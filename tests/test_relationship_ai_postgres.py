@@ -69,7 +69,7 @@ class RelationshipAIPostgresTests(unittest.TestCase):
             if premium:
                 usage.set_plan(db, 1, 'premium', now-timedelta(days=1), now+timedelta(days=28))
                 user = db.get(User, 1)
-                plan, count, start = 'premium', 299, user.current_period_start
+                plan, count, start = 'premium', 999, user.current_period_start
             else:
                 plan, count, start = 'free', 8, None  # one pre-migration success already exists
             db.add_all([GPTUsage(user_id=1, chart_id=1, status='succeeded', plan=plan, period_start=start) for _ in range(count)])
@@ -93,7 +93,7 @@ class RelationshipAIPostgresTests(unittest.TestCase):
             usage.finalize(db, 1, winner, 'Final slot', 'Answer')
             state = usage.account_usage(db, 1)
             self.assertEqual(state['gpt_messages_available'], 0)
-            self.assertEqual(state['gpt_messages_used'], 300 if premium else 10)
+            self.assertEqual(state['gpt_messages_used'], 1000 if premium else 10)
 
     def test_natal_relationship_final_free_slot(self):
         rid, _ = self.subjects()
