@@ -563,7 +563,6 @@ class LavaTests(unittest.TestCase):
             ("unpaid other id", "payment.failed", {**unpaid, "id": str(uuid4())}, "subscription_id"),
             ("unpaid no id", "payment.failed", no_id, "subscription_id"),
             ("unpaid other buyer", "payment.failed", {**unpaid, "buyer": {"email": "b@example.test"}}, "subscription_buyer"),
-            ("unpaid other periodicity", "payment.failed", {**unpaid, "periodicity": "PERIOD_YEAR"}, "subscription_periodicity"),
             ("unpaid no status", "payment.failed", no_status, "subscription_payments"),
             # Something was paid: every check stays as strict as before.
             ("paid null subscriptionStatus", "payment.success", {**paid, "subscriptionStatus": None}, "subscription_status"),
@@ -580,8 +579,9 @@ class LavaTests(unittest.TestCase):
                 self.assertEqual((r.status_code, r.json().get("detail")),
                                  (400, "Invalid or unverified Lava event"), r.text)
                 self.assertEqual(self.attempt_and_access(), ("ready", None, "free", 0))
+                named = {"periodicity": None, "saved": "MONTHLY"} if reason == "subscription_periodicity" else {}
                 self.assertEqual(refusals(records, WEBHOOK_REFUSED),
-                                 [{"event_type": kind, "http_status": 400, "reason": reason}])
+                                 [{"event_type": kind, "http_status": 400, "reason": reason, **named}])
 
     def test_webhook_refusal_writes_one_closed_line(self):
         other_contract, other_product = str(uuid4()), str(uuid4())
@@ -632,9 +632,109 @@ class LavaTests(unittest.TestCase):
         self.assertEqual(self.attempt_and_access(), ("ready", None, "free", 0))
         self.assertEqual(refusals(records, CHECKOUT_REFUSED), [{"reason": "subscription_id"}])
 
+    # --- LAVA-PERIOD (tasks/LAVA-PERIOD/DESIGN.md §2, §4, §5): another periodicity on an unpaid / a paid answer ---
+    def test_retry_after_unpaid_attempt_with_other_periodicity_opens_new_invoice(self):
+        cases = (  # saved with the attempt, shown by Lava, written to the journal
+            ("MONTHLY", "PERIOD_YEAR", "PERIOD_YEAR"),
+            ("MONTHLY", "ONE_TIME", "ONE_TIME"),
+            ("MONTHLY", "weekly", "other"),
+            ("MONTHLY", {"unit": "week"}, "other"),  # not even a string: the line must not break the outcome
+            ("PERIOD_YEAR", "MONTHLY", "MONTHLY"),
+        )
+        for saved, shown, written in cases:
+            with self.subTest(saved=saved, shown=shown):
+                with self.sessions() as db:  # forget the attempt the previous sub-case created
+                    db.query(LavaCheckout).filter(LavaCheckout.id != "bound").delete()
+                    db.get(LavaCheckout, "bound").periodicity = saved
+                    db.commit()
+                self.reset_attempt()
+                self.unpaid(periodicity=shown)
+                self.network.reset_mock()
+                with captured_logs() as records:
+                    r = self.client.post("/payments/lava/checkout", headers=self.owner)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["url"], self.invoice["paymentUrl"])
+                self.assertEqual(len([c for c in self.network.call_args_list if c.args[0] == "POST"]), 1)
+                self.assertEqual(self.attempt_and_access(), ("failed", None, "free", 0))
+                self.assertEqual(refusals(records, CHECKOUT_REFUSED), [])
+                self.assertEqual(refusals(records, UNPAID_MISMATCH), [{"periodicity": written, "saved": saved}])
+
+    def test_unpaid_failure_with_other_periodicity_is_processed(self):
+        missing = object()
+        line = {"periodicity": "PERIOD_YEAR", "saved": "MONTHLY"}
+        for name, value, lines in (("other", "PERIOD_YEAR", [line]), ("same", "MONTHLY", []),
+                                   ("missing", missing, []), ("null", None, [])):
+            with self.subTest(periodicity=name):
+                self.reset_attempt()
+                self.unpaid(periodicity=value)
+                if value is missing:
+                    del self.snapshot["periodicity"]
+                with captured_logs() as records:
+                    self.assert_abandoned_payment_processed()
+                self.assertEqual(refusals(records, UNPAID_MISMATCH), lines)
+                self.assertEqual(refusals(records, WEBHOOK_REFUSED), [])
+
+    def test_unpaid_other_periodicity_still_waits_and_never_grants(self):
+        cases = (
+            ("payment.failed", {"status": "IN_PROGRESS", "subscriptionStatus": None},
+             "Payment failure confirmation is pending"),
+            ("payment.success", {}, "Payment confirmation is pending"),
+        )
+        for kind, changes, detail in cases:
+            with self.subTest(kind):
+                self.reset_attempt()
+                self.unpaid(periodicity="PERIOD_YEAR", **changes)
+                with captured_logs() as records:
+                    r = self.send(self.event(kind))
+                self.assertEqual((r.status_code, r.json().get("detail")), (503, detail), r.text)
+                self.assertEqual(self.attempt_and_access(), ("ready", None, "free", 0))
+                self.assertEqual(refusals(records, UNPAID_MISMATCH),
+                                 [{"periodicity": "PERIOD_YEAR", "saved": "MONTHLY"}])
+                self.assertEqual(refusals(records, WEBHOOK_REFUSED),
+                                 [{"event_type": kind, "http_status": 503, "reason": "confirmation_pending"}])
+
+    def test_paid_other_periodicity_refused_with_closed_values(self):
+        paid, missing = copy.deepcopy(self.snapshot), object()
+        cases = (("PERIOD_YEAR", "PERIOD_YEAR"), ("ONE_TIME", "ONE_TIME"), (None, None), (missing, None),
+                 ("yearly", "other"), (12, "other"), ({"unit": "yearly"}, "other"))
+        private = (CONTRACT, PRODUCT, OFFER, "a@example.test", "799", "RUB", "yearly")
+        for shown, written in cases:
+            with self.subTest(periodicity="missing" if shown is missing else shown):
+                self.snapshot = {**paid, "periodicity": shown}
+                if shown is missing:
+                    del self.snapshot["periodicity"]
+                with captured_logs() as records:
+                    r = self.send(self.event("payment.success"))
+                self.assertEqual((r.status_code, r.json().get("detail")),
+                                 (400, "Invalid or unverified Lava event"), r.text)
+                self.assertEqual(self.attempt_and_access(), ("ready", None, "free", 0))
+                self.assertEqual(refusals(records, WEBHOOK_REFUSED), [{
+                    "event_type": "payment.success", "http_status": 400, "reason": "subscription_periodicity",
+                    "periodicity": written, "saved": "MONTHLY"}])
+                self.assertEqual(refusals(records, UNPAID_MISMATCH), [])
+                for record in records:
+                    if record.getMessage().startswith(WEBHOOK_REFUSED):
+                        self.assertIsNone(record.exc_info)
+                        for value in private:
+                            self.assertNotIn(value, record.getMessage())
+
+    def test_checkout_refusal_on_paid_answer_names_periodicity(self):
+        # The invoice reads FAILED, yet a renewal was paid: the strict path, no new invoice.
+        self.unpaid(periodicity="PERIOD_YEAR", recurrentPayments=[
+            {"id": RENEWAL, "datetime": iso(self.start), "status": "COMPLETED", "amount": 799, "currency": "RUB"}])
+        with captured_logs() as records:
+            r = self.client.post("/payments/lava/checkout", headers=self.owner)
+        self.assertEqual((r.status_code, r.json().get("detail")), (502, billing.CHECKOUT_UNKNOWN), r.text)
+        self.assertFalse(any(c.args[0] == "POST" for c in self.network.call_args_list))
+        self.assertEqual(self.attempt_and_access(), ("ready", None, "free", 0))
+        self.assertEqual(refusals(records, CHECKOUT_REFUSED),
+                         [{"reason": "subscription_periodicity", "periodicity": "PERIOD_YEAR", "saved": "MONTHLY"}])
+        self.assertEqual(refusals(records, UNPAID_MISMATCH), [])
+
 
 # LAVA-HOOK-400: the two journal lines and the closed list of reasons (DESIGN §2.1).
 WEBHOOK_REFUSED, CHECKOUT_REFUSED = "Lava webhook refused ", "Lava checkout refused "
+UNPAID_MISMATCH = "Lava unpaid periodicity mismatch "  # LAVA-PERIOD DESIGN §2
 REFUSAL_REASONS = {"event_invalid", "binding_pending", "checkout_mismatch", "pack_mismatch", "pack_pending",
                    "subscription_id", "subscription_buyer", "subscription_periodicity", "subscription_status",
                    "subscription_dates", "subscription_payments", "subscription_amount", "confirmation_pending",
