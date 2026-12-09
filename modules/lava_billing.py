@@ -16,7 +16,7 @@ from database.queries import User, BillingEvent, LavaCheckout, QuestionPack
 from modules import lava_client as api
 from modules import offers
 from modules.subscription_access import apply_subscription_access
-from modules.usage import locked_user
+from modules.usage import locked_user, add_months
 from modules.plans import effective_plan
 from modules.billing_conflicts import conflict_for, record_conflict, locked_billing_user
 from modules.product_analytics import capture_payment_failure
@@ -49,6 +49,8 @@ REFUSAL_REASONS = frozenset({
 
 # Documented `Periodicity` values (LAVA-PERIOD DESIGN §2): a journal line names one of these, null or "other".
 LAVA_PERIODICITIES = frozenset({"ONE_TIME", "MONTHLY", "PERIOD_90_DAYS", "PERIOD_180_DAYS", "PERIOD_YEAR"})
+# Calendar months of a saved Lava term (DECISIONS 65): the paid end when Lava shows no usable `expiredAt`.
+TERM_MONTHS = {"MONTHLY": 1, "PERIOD_YEAR": 12}
 
 # An unpaid link is handed out again only while young; its Lava page may die later (LAVA-RELINK DESIGN §2, §8).
 # Ages use the server clock that wrote created_at (datetime.utcnow), never Lava's time.
@@ -451,13 +453,19 @@ def snapshot(checkout):
                 raise ValueError()
             status = "FAILED" if value["status"] == "FAILED" else None
         stage = "subscription_dates"
-        # API supplies exact expiry; never synthesize a month by adding 30 days.
+        # Lava's exact expiry when it is after the payment; otherwise the saved term below (never +30 days).
         end = utc(value["expiredAt"]) if value.get("expiredAt") else None
         cancelled = utc(value["cancelledAt"]) if value.get("cancelledAt") else None
         terminated = utc(value["terminatedAt"]) if value.get("terminatedAt") else None
         stage = "subscription_amount"
         if paid and not pays_saved_term(paid, checkout.periodicity):
             raise ValueError()
+        if paid and (end is None or end <= paid[0]):
+            # DECISIONS 65: Lava may omit `expiredAt` on a paid contract; the end is payment + the saved term.
+            refusal_logger.warning("Lava period end from term %s", json.dumps({
+                "expired_at": "missing" if end is None else "not_after_paid",
+                "saved": closed_periodicity(checkout.periodicity)}))
+            end = add_months(paid[0], TERM_MONTHS[checkout.periodicity])
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
         raise Refused(stage, **named) from None
     return dict(paid=paid[0] if paid else None, end=end, cancelled=cancelled,
