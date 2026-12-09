@@ -809,7 +809,7 @@ class Metrics2LavaWebhookTests(Metrics2Base):
     # B9 ------------------------------------------------------------------
     def test_b9_missing_paid_period_after_binding_is_one_confirmation_event(self):
         self.choose(owner=self.owner)
-        self.snapshot['expiredAt'] = None
+        self.snapshot['expiredAt'] = 'not-a-date'
         before = self.ledger()
         value = self.event()
         for _ in range(3):
@@ -829,7 +829,7 @@ class Metrics2LavaWebhookTests(Metrics2Base):
         foreign = self.event(); foreign['buyer']['email'] = 'b@example.test'
         self.assertEqual(self.send(foreign).status_code, 400)
         self.assertEqual(self.events('payment_failed'), [])
-        self.snapshot['expiredAt'] = None  # positive control
+        self.snapshot['expiredAt'] = 'not-a-date'  # positive control
         self.assertEqual(self.send(self.event()).status_code, 400)
         self.assertEqual([self.core(row) for row in self.events('payment_failed')], [{'provider': 'lava', 'stage': 'confirmation'}])
 
@@ -905,7 +905,7 @@ class Metrics2LavaWebhookTests(Metrics2Base):
                     self.assertEqual(db.get(LavaCheckout, 'bound').state, 'failed')
                     self.assertIsNone(db.get(User, 1).payment_provider)
                 self.clear_facts()
-        self.snapshot.update(status='COMPLETED', subscriptionStatus='ACTIVE', expiredAt=None)
+        self.snapshot.update(status='COMPLETED', subscriptionStatus='ACTIVE', expiredAt='not-a-date')
         before = self.ledger()
         with everywhere('capture_business', side_effect=RuntimeError('CANARY')):
             refused = self.send(self.event('payment.success', datetime.utcnow()))
