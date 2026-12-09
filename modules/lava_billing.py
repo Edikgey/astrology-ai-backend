@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
@@ -49,6 +49,20 @@ REFUSAL_REASONS = frozenset({
 
 # Documented `Periodicity` values (LAVA-PERIOD DESIGN §2): a journal line names one of these, null or "other".
 LAVA_PERIODICITIES = frozenset({"ONE_TIME", "MONTHLY", "PERIOD_90_DAYS", "PERIOD_180_DAYS", "PERIOD_YEAR"})
+
+# An unpaid link is handed out again only while young; its Lava page may die later (LAVA-RELINK DESIGN §2, §8).
+# Ages use the server clock that wrote created_at (datetime.utcnow), never Lava's time.
+LINK_REUSE = timedelta(minutes=10)
+STALE_IN_PROGRESS = timedelta(minutes=60)  # an abandoned bank session ends well before this
+
+
+def fresh_link(created_at):
+    return created_at > datetime.utcnow() - LINK_REUSE
+
+
+def replaceable(status, created_at):
+    """An unpaid invoice that may be left payable and replaced by a new one: NEW, or IN_PROGRESS long abandoned."""
+    return status == "NEW" or (status == "IN_PROGRESS" and created_at <= datetime.utcnow() - STALE_IN_PROGRESS)
 
 
 class Refused(ValueError):
@@ -206,12 +220,13 @@ def create_checkout(db, user_id, product="premium_month"):
         if old and old.state in ("creating", "ready"):
             if not old.payment_url:
                 raise HTTPException(409, CREATION_UNCLEAR)
-            # Reuse the link only if its payment would be accepted as the primary subscription.
-            if old.periodicity == periodicity and owns_checkout(db, user, old):
+            # Reuse a young link only, and only if its payment would be accepted as the primary subscription.
+            if old.periodicity == periodicity and owns_checkout(db, user, old) and fresh_link(old.created_at):
                 db.commit()
                 return {"url": old.payment_url}
-            # Lava cannot cancel an invoice: replace it only when Lava read it as NEW in this request.
-            if read != (old.id, "NEW"):
+            # Lava cannot cancel an invoice: replace it only when Lava read it in this request as NEW,
+            # or as IN_PROGRESS abandoned for an hour.
+            if not (read and read[0] == old.id and replaceable(read[1], old.created_at)):
                 raise HTTPException(409, CHECKOUT_PENDING)
             replace = old.id
         email = user.email
@@ -274,9 +289,10 @@ def create_pack_checkout(db, user_id, offer):
         if pack:
             if not pack.contract_id or not pack.payment_url:
                 raise HTTPException(409, CREATION_UNCLEAR)
-            binding, contract, buyer, url = pack.id, pack.contract_id, pack.buyer_email, pack.payment_url
+            binding, contract, buyer, url, created = pack.id, pack.contract_id, pack.buyer_email, pack.payment_url, pack.created_at
             db.rollback()
-            # Read before reuse: FAILED opens a new invoice, a paid or paying one is never offered again.
+            # Read before reuse: a young NEW link is offered again; FAILED, an older NEW or an abandoned IN_PROGRESS
+            # opens a new invoice; a paid or paying one is never offered again.
             invoice = api.request("GET", "/api/v2/invoices/" + contract)
             try:
                 if api.external_id(invoice["id"]) != contract or invoice["buyer"]["email"] != buyer:
@@ -286,16 +302,17 @@ def create_pack_checkout(db, user_id, offer):
                     raise ValueError()
             except (ValueError, KeyError, TypeError, AttributeError):
                 raise HTTPException(502, CHECKOUT_UNKNOWN) from None
-            if status == "NEW":
+            if status == "NEW" and fresh_link(created):
                 return {"url": url}
-            if status != "FAILED":
+            if status != "FAILED" and not replaceable(status, created):
                 raise HTTPException(409, offers.PACK_PENDING)
             locked_user(db, user_id)
             pack = db.get(QuestionPack, binding)
             db.refresh(pack)
             if pack.state != "ready":
                 raise HTTPException(409, offers.PACK_PENDING)
-            pack.state = "failed"
+            # A replaced invoice stays payable in Lava; process_pack_payment still grants it from "expired".
+            pack.state = "failed" if status == "FAILED" else "expired"
             db.commit()
         db.rollback()
         product = api.verified_offer(offer, "question_pack")
@@ -655,7 +672,8 @@ def process_pack_payment(db, event, pack):
     pack = db.get(QuestionPack, pack_id)
     db.refresh(pack)
     outcome = "pack_unchanged"
-    if pack.state in ("creating", "ready"):
+    # expired: replaced by a newer invoice, still payable in Lava, so its payment is granted.
+    if pack.state in ("creating", "ready") or (success and pack.state == "expired"):
         pack.state = "paid" if success else "failed"
         if success:
             pack.paid_at = datetime.utcnow()
