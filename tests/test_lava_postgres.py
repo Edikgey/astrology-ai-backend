@@ -282,6 +282,54 @@ class LavaPostgresTests(unittest.TestCase):
             self.assertEqual([(c.periodicity, c.state) for c in rows], [("MONTHLY", "superseded"), ("PERIOD_YEAR", "ready")])
             self.assertEqual(rows[1].payment_url, results[0][1])
 
+    # --- LAVA-RELINK test 4 (tasks/LAVA-RELINK/DESIGN.md @ 3a54bd0, §5 test 4, §4 "Двойной клик / две вкладки") ---
+    def test_relink_two_tabs_old_link_one_invoice(self):
+        """An unpaid month link 11 minutes old (Lava NEW); two tabs click the month at once; both pass the first lock and
+        the catalog (Barrier in verified_offer, as s7), the second lock on users orders them: one new invoice, one 409.
+        Red on aab74e6: both tabs get the old link back and nothing is posted: ([200, 200], [])."""
+        self.migrate()
+        old, old_url = str(uuid4()), "https://pay.example.test/month-old"
+        with self.sessions() as db:
+            buyer = db.get(User, 2).email
+            db.add(LavaCheckout(user_id=2, contract_id=old, offer_id=OFFER, product_id=PRODUCT, buyer_email=buyer,
+                                payment_url=old_url, state="ready", periodicity="MONTHLY",
+                                created_at=datetime.utcnow() - timedelta(minutes=11)))
+            db.commit()
+        lock, posts, barrier = Lock(), [], Barrier(2)
+
+        def lava(method, path, **kwargs):
+            if method == "GET" and path == "/api/v2/invoices/" + old:
+                return {"id": old, "status": "NEW", "buyer": {"email": buyer}}
+            if method == "POST" and path == "/api/v3/invoice":
+                with lock:
+                    posts.append(kwargs["json"]["periodicity"])
+                    return {"id": str(uuid4()), "paymentUrl": "https://pay.example.test/month/%d" % len(posts),
+                            "amountTotal": {"currency": "RUB", "amount": 799}}
+            raise AssertionError("unexpected Lava call %s %s" % (method, path))
+
+        def offer(offer_id, option="premium_month"):
+            barrier.wait(timeout=WAIT)  # both tabs pass the catalog check before either takes the second lock
+            return PRODUCT
+
+        def tab(_):
+            with self.sessions() as db:
+                try:
+                    return 200, billing.create_checkout(db, 2, "premium_month")["url"]
+                except HTTPException as exc:
+                    return exc.status_code, exc.detail
+                except Exception as exc:  # BrokenBarrierError from a bounded wait: a result, not a hang
+                    return "error", type(exc).__name__
+        with patch.dict(os.environ, ENV), patch.object(billing.api, "request", side_effect=lava), \
+                patch.object(billing.api, "verified_offer", side_effect=offer), ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(tab, range(2)), key=lambda r: str(r[0]))
+        self.assertEqual(([r[0] for r in results], posts), ([200, 409], ["MONTHLY"]), results)
+        self.assertNotEqual(results[0][1], old_url)
+        self.assertEqual(results[1][1], "Оплата уже создаётся. Обновите страницу.")
+        with self.sessions() as db:
+            rows = db.query(LavaCheckout).filter_by(user_id=2).order_by(LavaCheckout.created_at).all()
+            self.assertEqual([(c.periodicity, c.state) for c in rows], [("MONTHLY", "superseded"), ("MONTHLY", "ready")])
+            self.assertEqual(rows[1].payment_url, results[0][1])
+
     # --- PAY-LAVA-CANCEL C8-C10(tasks/PAY-LAVA-CANCEL/DESIGN.md §3 "Двойное нажатие и две вкладки", §5) -------
     # Real cancel_subscription + real lava_client.request over httpx.MockTransport; row locks are PostgreSQL's.
     PENDING = (200, {"pending": True}, None)

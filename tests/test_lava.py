@@ -247,7 +247,11 @@ class LavaTests(unittest.TestCase):
 
     def test_pending_reopen_reuses_url_without_invoice(self):
         with self.sessions() as db:
-            db.get(LavaCheckout, "bound").payment_url = "https://pay.example.test/existing"
+            bound = db.get(LavaCheckout, "bound")
+            bound.payment_url = "https://pay.example.test/existing"
+            # LAVA-RELINK (DESIGN §5 test 2): a reopen within 10 minutes reuses the link; the 2-day-old
+            # fixture age pinned the defect (a dead link handed out again).
+            bound.created_at = datetime.utcnow() - timedelta(minutes=1)
             db.commit()
         for _ in range(2):
             r = self.client.post("/payments/lava/checkout", headers=self.owner)
