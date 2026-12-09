@@ -441,7 +441,7 @@ class LavaTests(unittest.TestCase):
         self.snapshot["buyer"]["email"] = "different@example.test"
         self.assertEqual(self.send(self.event()).status_code, 400)
         self.snapshot["buyer"]["email"] = "a@example.test"
-        self.snapshot["expiredAt"] = None
+        self.snapshot["expiredAt"] = "not-a-date"
         self.assertEqual(self.send(self.event()).status_code, 400)
         self.network.side_effect = HTTPException(502, "unavailable")
         self.assertEqual(self.send(self.event()).status_code, 502)
