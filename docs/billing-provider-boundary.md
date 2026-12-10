@@ -85,7 +85,7 @@ Products the browser may name: POST /payments/{stripe,lava}/checkout takes an
 optional body {"product": "premium_month" | "premium_year" | "question_pack"}. No
 body is the old monthly request; extra fields are ignored and never used; any other
 product is 422. Amounts and the pack size are server constants (modules/offers.py):
-annual USD 69.99 / RUB 4 790, pack +50 questions USD 4.99 / RUB 399, month unchanged.
+annual USD 69.99 / RUB 4 790, pack +300 questions (DECISIONS №69) USD 4.99 / RUB 399, month unchanged.
 The provider is read before every payment and must show exactly that price.
 
 Variables (names only; values live in Railway): STRIPE_PREMIUM_ANNUAL_PRICE_ID,

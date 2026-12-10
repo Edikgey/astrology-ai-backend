@@ -40,7 +40,7 @@ class FreeBetaTests(unittest.TestCase):
     def test_public_config_is_safe_uncached_and_client_cannot_enable_beta(self):
         response = self.client.get('/public-config', headers={'Origin':'https://mylunariaai.com'})
         # PRICING-1 (DESIGN §12, decisions 27/28): /public-config also carries `offers`; in beta nothing is on sale.
-        no_offers = {'premium_year': False, 'question_pack': False, 'pack_size': 50}
+        no_offers = {'premium_year': False, 'question_pack': False, 'pack_size': 300}
         self.assertEqual(response.json(), {'free_beta_enabled':True, 'offers': no_offers})
         self.assertEqual(response.headers['cache-control'], 'no-store')
         self.assertEqual(response.headers['access-control-allow-origin'], 'https://mylunariaai.com')

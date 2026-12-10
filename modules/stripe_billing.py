@@ -799,6 +799,7 @@ def process_pack_session(db, client, key, kind, occurred, session, account, live
         pack.state, pack.session_id = target, session["id"]
         if target == "paid":
             pack.paid_at, pack.payment_intent_id = datetime.utcnow(), intent_id
+            pack.quantity = max(pack.quantity, offers.PACK_SIZE)  # a row written before №69 grants the new size
         outcome = "pack_granted" if target == "paid" else "pack_" + target
     db.get(BillingEvent, key).outcome = outcome
     db.commit()
