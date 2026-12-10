@@ -1,7 +1,7 @@
 """Paid products the browser may name (PRICING-1, DESIGN §4).
 
 The browser chooses only one of PRODUCTS. Amounts and the pack size are server constants approved by the
-owner (DECISIONS №28) and are checked against the provider before every payment; the provider ids of the
+owner (DECISIONS №28; pack size 300, №69) and are checked against the provider before every payment; the provider ids of the
 new options come from the environment (names only in git). The month keeps its existing configuration.
 """
 import os
@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 PRODUCTS = ("premium_month", "premium_year", "question_pack")
-PACK_SIZE = 50
+PACK_SIZE = 300
 STRIPE_CENTS = {"premium_month": 999, "premium_year": 6999, "question_pack": 499}
 LAVA_RUB = {"premium_month": Decimal("799"), "premium_year": Decimal("4790"), "question_pack": Decimal("399")}
 LAVA_PERIODICITY = {"premium_month": "MONTHLY", "premium_year": "PERIOD_YEAR", "question_pack": "ONE_TIME"}

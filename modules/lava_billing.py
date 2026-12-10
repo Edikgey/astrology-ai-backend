@@ -685,6 +685,7 @@ def process_pack_payment(db, event, pack):
         pack.state = "paid" if success else "failed"
         if success:
             pack.paid_at = datetime.utcnow()
+            pack.quantity = max(pack.quantity, offers.PACK_SIZE)  # a row written before №69 grants the new size
         outcome = "pack_granted" if success else "pack_failed"
     db.get(BillingEvent, event["key"]).outcome = outcome
     db.commit()
