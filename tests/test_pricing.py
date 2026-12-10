@@ -1,7 +1,7 @@
 """PRICING-1 regression, backend (SQLite part). Written before the code; red on 393158f except GUARD cases.
 
 Source: tasks/PRICING-1/DESIGN.md @ 70408f8 (§2 packs, §3 annual variant A, §4 API and analytics, §5 names,
-§9 BE-1..BE-13, §10 slice 0) and DECISIONS №28: annual $69.99 / 4 790 ₽, pack +50 questions $4.99 / 399 ₽,
+§9 BE-1..BE-13, §10 slice 0) and DECISIONS №28: annual $69.99 / 4 790 ₽, pack +300 questions (50 until DECISIONS №69) $4.99 / 399 ₽,
 annual = 1000 questions in each month of the year (№59), packs never expire, refund/dispute removes only the unused
 remainder, no trial, monthly unchanged ($9.99 / 799 ₽).
 
@@ -39,7 +39,7 @@ from modules import stripe_billing, usage
 from modules import product_analytics_schema as schema
 
 FLAG = 'LUNARIA_FREE_BETA_ENABLED'
-PACK_SIZE = 50
+PACK_SIZE = 300  # DECISIONS №69 (was 50)
 STRIPE_MONTH_CENTS, STRIPE_ANNUAL_CENTS, STRIPE_PACK_CENTS = 999, 6999, 499
 LAVA_MONTH_RUB, LAVA_ANNUAL_RUB, LAVA_PACK_RUB = 799, 4790, 399
 ANNUAL_PRICE, PACK_PRICE = 'price_annualIsolated', 'price_packIsolated'
@@ -1753,6 +1753,97 @@ class PricingPremium1000Tests(PricingBase):
         with patch.dict(os.environ, {FLAG: 'true'}):
             beta = self.usage_of(self.owner)
         self.assertEqual((beta['gpt_messages_limit'], beta['gpt_limit_type']), (None, 'unlimited'))
+
+
+# =========================================================================== PACK-300 — a question pack gives 300 questions
+class PricingPack300Tests(PricingBase):
+    # DECISIONS №69, tasks/PACK-300/DESIGN.md §6. The numbers are literals on purpose: a test that read
+    # PACK_SIZE / offers.PACK_SIZE would not notice a wrong size. Test 6 is a GUARD: green before and after.
+    def spend_free_questions(self, user_id=2):
+        self.seed_usage(10, user_id=user_id)  # the free plan (10 of 10) is spent, so a pack pays next
+
+    def test_p300_public_config_pack_size_300(self):
+        self.assertEqual(self.client.get('/public-config').json()['offers']['pack_size'], 300)
+        with patch.dict(os.environ, {FLAG: 'true'}):
+            beta = self.client.get('/public-config').json()
+        self.assertEqual((beta['free_beta_enabled'], beta['offers']['pack_size']), (True, 300))
+
+    def test_p300_stripe_new_pack_300_refund_takes_rest(self):
+        session_id, pack_id = self.buy_stripe_pack()
+        self.assertEqual(self.pack(pack_id)['quantity'], 300)
+        self.assertEqual(self.send(self.pay_stripe_pack(session_id)).status_code, 200)
+        self.assertEqual(self.pack(pack_id)['quantity'], 300)
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 300)
+        self.spend_free_questions()
+        self.spend(2)
+        self.spend(2)
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 298)
+        self.assertEqual(self.refund_stripe('pi_pack').status_code, 200)
+        row = self.pack(pack_id)
+        self.assertEqual((row['state'], row['revoke_reason'], row['quantity']), ('revoked', 'refund', 300))
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 0)
+        self.assertEqual(self.pack_uses(pack_id), 2)
+
+    def test_p300_lava_new_pack_300_chargeback_takes_rest(self):
+        contract, _ = self.buy_lava_pack()
+        self.assertEqual(self.packs(2)[0]['quantity'], 300)
+        self.grant_lava_pack(contract)
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 300)
+        self.spend_free_questions()
+        self.spend(2)
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 299)
+        self.assertEqual(self.send_lava(self.lava_financial('chargeback.initiated')).status_code, 200)
+        row = self.packs(2)[0]
+        self.assertEqual((row['state'], row['revoke_reason'], row['quantity']), ('revoked', 'dispute', 300))
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 0)
+        self.assertEqual(self.pack_uses(row['id']), 1)
+
+    def test_p300_row_written_before_release_paid_after_gets_300(self):
+        # A row created by the old code (quantity 50) and paid after the release is credited as 300 (DESIGN §3 item 2).
+        session_id, pack_id = self.buy_stripe_pack()
+        with self.engine.begin() as conn:
+            conn.execute(text('UPDATE question_packs SET quantity = 50 WHERE id = :p'), {'p': pack_id})
+        again = self.checkout('stripe', self.other, 'question_pack')  # Stripe hands the same open session out again
+        self.assertEqual((again.status_code, again.json()['session_id']), (200, session_id), again.text)
+        self.assertEqual(self.send(self.pay_stripe_pack(session_id)).status_code, 200)
+        row = self.pack(pack_id)
+        self.assertEqual((row['state'], row['quantity']), ('paid', 300))
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 300)
+        # Lava: the old invoice of a row the replacement marked `expired` is still paid and credited as 300.
+        contract, _ = self.buy_lava_pack()
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE question_packs SET quantity = 50, state = 'expired' WHERE contract_id = :c"), {'c': contract})
+        self.assertEqual(self.grant_lava_pack(contract).json()['outcome'], 'pack_granted')
+        lava_row, = [p for p in self.packs(2) if p['contract_id'] == contract]
+        self.assertEqual((lava_row['state'], lava_row['quantity']), ('paid', 300))
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 600)
+
+    def test_p300_last_question_299_then_refusal(self):
+        session_id, pack_id = self.buy_stripe_pack()
+        self.assertEqual(self.send(self.pay_stripe_pack(session_id)).status_code, 200)
+        self.spend_free_questions()
+        with self.sessions() as db:
+            db.add_all([GPTUsage(user_id=2, chart_id=1000, status='succeeded', plan='free', pack_id=pack_id) for _ in range(299)])
+            db.commit()
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 1)
+        self.spend(2)  # the 300th question is paid from the pack
+        self.assertEqual((self.pack_uses(pack_id), self.usage_of(self.other)['pack_questions_remaining']), (300, 0))
+        self.assertEqual(self.refused(2)['code'], 'GPT_LIMIT_REACHED')
+
+    def test_p300_guard_bought_before_release_unchanged(self):
+        # GUARD: green before and after - packs paid before the release keep their written size and state.
+        old = self.seed_pack(user_id=2, quantity=50)
+        revoked = self.seed_pack(user_id=2, quantity=50, state='revoked', paid_at=datetime.utcnow() - timedelta(hours=2))
+        self.spend_free_questions()
+        for _ in range(10):
+            self.spend(2)
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'], 40)
+        session_id, new_id = self.buy_stripe_pack()
+        self.assertEqual(self.send(self.pay_stripe_pack(session_id)).status_code, 200)
+        new_quantity = self.pack(new_id)['quantity']
+        self.assertEqual(self.usage_of(self.other)['pack_questions_remaining'] - new_quantity, 40)
+        self.assertEqual([(self.pack(i)['quantity'], self.pack(i)['state']) for i in (old, revoked)], [(50, 'paid'), (50, 'revoked')])
+        self.assertEqual((self.pack_uses(old), self.pack_uses(revoked)), (10, 0))
 
 
 # =========================================================================== BE-12 — /account/usage and /public-config
